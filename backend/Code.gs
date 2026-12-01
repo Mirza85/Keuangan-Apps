@@ -12,7 +12,7 @@
  * 5. Salin Web App URL dan masukkan di tab Pengaturan pada aplikasi frontend.
  */
 
-const DEFAULT_API_SECRET = 'ganti-dengan-secret-key-anda';
+const DEFAULT_API_SECRET = '';
 const APP_TIMEZONE = 'Asia/Jakarta';
 
 const SHEETS = Object.freeze({

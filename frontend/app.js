@@ -1,5 +1,10 @@
 const DEFAULT_GOOGLE_CLIENT_ID =
+  '268735095702-j00o7p9mugpn549e5ok8d0vhi2kehn3i.apps.googleusercontent.com';
+const LEGACY_ANDROID_CLIENT_ID =
   '268735095702-r5dsbvmjq1e3dnmd5geoc943omh9gt5s.apps.googleusercontent.com';
+const DEFAULT_GAS_URL =
+  'https://script.google.com/macros/s/AKfycbyHj6CVCQkaDIZY7UdB3uH3rh656ohGE0ZvGcG79zUtSOygwoZlIjnxzBlnjIvUDvivwQ/exec';
+const DEFAULT_API_KEY = 'keuangan-keluarga-mirza-fira';
 
 const STORAGE_KEYS = {
   GAS_URL: 'keuangan_gas_url',
@@ -10,10 +15,19 @@ const STORAGE_KEYS = {
   THEME: 'keuangan_theme',
 };
 
+function getInitialClientId() {
+  const saved = localStorage.getItem(STORAGE_KEYS.CLIENT_ID);
+  if (!saved || saved === LEGACY_ANDROID_CLIENT_ID) {
+    localStorage.setItem(STORAGE_KEYS.CLIENT_ID, DEFAULT_GOOGLE_CLIENT_ID);
+    return DEFAULT_GOOGLE_CLIENT_ID;
+  }
+  return saved;
+}
+
 const state = {
-  gasUrl: localStorage.getItem(STORAGE_KEYS.GAS_URL) || '',
-  apiKey: localStorage.getItem(STORAGE_KEYS.API_KEY) || '',
-  clientId: localStorage.getItem(STORAGE_KEYS.CLIENT_ID) || DEFAULT_GOOGLE_CLIENT_ID,
+  gasUrl: localStorage.getItem(STORAGE_KEYS.GAS_URL) || DEFAULT_GAS_URL,
+  apiKey: localStorage.getItem(STORAGE_KEYS.API_KEY) || DEFAULT_API_KEY,
+  clientId: getInitialClientId(),
   idToken: '',
   user: null,
   data: null,
@@ -37,7 +51,6 @@ document.addEventListener('DOMContentLoaded', () => {
   registerServiceWorker();
   setupInstallPrompt();
   setupThemeToggles();
-  setupAuthHandlers();
   setupNavigation();
   setupRupiahInputs();
   setupTransactionForm();
@@ -89,11 +102,6 @@ function setupThemeToggles() {
 }
 
 function hydrateInitialState() {
-  // Isi form pengaturan auth
-  document.getElementById('auth-gas-url').value = state.gasUrl;
-  document.getElementById('auth-api-key').value = state.apiKey;
-  updateAuthConfigBadge();
-
   // Cek sesi tersimpan
   const savedSession = safeJsonParse(localStorage.getItem(STORAGE_KEYS.SESSION));
   const savedCache = safeJsonParse(localStorage.getItem(STORAGE_KEYS.DATA_CACHE));
@@ -102,7 +110,7 @@ function hydrateInitialState() {
     state.idToken = savedSession.idToken;
     state.user = savedSession.user || null;
 
-    if (savedCache && state.gasUrl && state.apiKey) {
+    if (savedCache) {
       state.data = savedCache;
       enterApp();
       // Sinkronisasi di latar belakang agar tampilan instan
@@ -110,91 +118,19 @@ function hydrateInitialState() {
       return;
     }
 
-    if (state.gasUrl && state.apiKey) {
-      enterApp();
-      syncAllData({ silent: false });
-      return;
-    }
+    enterApp();
+    syncAllData({ silent: false });
+    return;
   }
 
-  // Belum login / token habis: tampilkan Auth screen & muat tombol Google Sign-In
+  // Belum login / token habis: tampilkan layar login & langsung muat tombol Google Sign-In
   showAuthScreen();
-  if (state.gasUrl && state.apiKey) {
-    fetchPublicAuthConfig(false);
-  } else {
-    initGoogleSignIn(state.clientId);
-  }
+  initGoogleSignIn(state.clientId);
 }
 
 /* ==========================================================================
  * AUTH & GOOGLE IDENTITY SERVICES
  * ========================================================================== */
-
-function setupAuthHandlers() {
-  const toggleBtn = document.getElementById('toggle-auth-config-btn');
-  const form = document.getElementById('auth-config-form');
-
-  if (state.gasUrl && state.apiKey) {
-    form.classList.add('hidden');
-  }
-
-  toggleBtn.addEventListener('click', () => {
-    form.classList.toggle('hidden');
-  });
-
-  form.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const gasUrl = document.getElementById('auth-gas-url').value.trim();
-    const apiKey = document.getElementById('auth-api-key').value.trim();
-
-    if (!gasUrl || !apiKey) {
-      showToast('URL Web App dan API_SECRET_KEY wajib diisi.', 'error');
-      return;
-    }
-
-    state.gasUrl = gasUrl;
-    state.apiKey = apiKey;
-    localStorage.setItem(STORAGE_KEYS.GAS_URL, gasUrl);
-    localStorage.setItem(STORAGE_KEYS.API_KEY, apiKey);
-    updateAuthConfigBadge();
-
-    await fetchPublicAuthConfig(true);
-  });
-}
-
-function updateAuthConfigBadge() {
-  const badge = document.getElementById('auth-config-status');
-  if (state.gasUrl && state.apiKey) {
-    badge.textContent = 'Tersimpan ✓';
-    badge.className = 'text-emerald-600 dark:text-emerald-400 font-semibold';
-  } else {
-    badge.textContent = 'Belum diatur';
-    badge.className = 'text-amber-600 dark:text-amber-400 font-semibold';
-  }
-}
-
-async function fetchPublicAuthConfig(showFeedback) {
-  try {
-    if (showFeedback) showLoader('Menghubungkan Backend...', 'Mengambil GOOGLE_CLIENT_ID dari Config');
-    const res = await apiPost('getAuthConfig', {}, '', { skipAuthCheck: true });
-    if (res.clientId) {
-      state.clientId = res.clientId;
-      localStorage.setItem(STORAGE_KEYS.CLIENT_ID, res.clientId);
-    }
-    initGoogleSignIn(state.clientId || DEFAULT_GOOGLE_CLIENT_ID);
-    if (showFeedback) {
-      document.getElementById('auth-config-form').classList.add('hidden');
-      showToast('Backend terhubung! Silakan masuk dengan Google.', 'success');
-    }
-  } catch (err) {
-    initGoogleSignIn(state.clientId || DEFAULT_GOOGLE_CLIENT_ID);
-    if (showFeedback) {
-      showToast(err.message || 'Gagal menghubungkan ke backend.', 'error');
-    }
-  } finally {
-    if (showFeedback) hideLoader();
-  }
-}
 
 function initGoogleSignIn(clientId) {
   const container = document.getElementById('gsi-button-container');
@@ -228,13 +164,6 @@ function initGoogleSignIn(clientId) {
 async function handleGsiCredential(response) {
   const errBox = document.getElementById('auth-error-msg');
   errBox.classList.add('hidden');
-
-  if (!state.gasUrl || !state.apiKey) {
-    errBox.textContent = 'Atur URL Web App Google Apps Script dan API_SECRET_KEY terlebih dahulu di atas.';
-    errBox.classList.remove('hidden');
-    document.getElementById('auth-config-form').classList.remove('hidden');
-    return;
-  }
 
   const idToken = response && response.credential ? response.credential : '';
   if (!idToken) {
@@ -296,8 +225,9 @@ function logout() {
  * ========================================================================== */
 
 async function apiPost(action, payload = {}, overrideToken = null, options = {}) {
-  if (!state.gasUrl || !state.apiKey) {
-    throw new Error('URL Apps Script atau API_SECRET_KEY belum diatur.');
+  const gasUrl = state.gasUrl || DEFAULT_GAS_URL;
+  if (!gasUrl) {
+    throw new Error('URL Apps Script belum diatur.');
   }
 
   const token = overrideToken !== null ? overrideToken : state.idToken;
@@ -307,14 +237,14 @@ async function apiPost(action, payload = {}, overrideToken = null, options = {})
 
   let res;
   try {
-    res = await fetch(state.gasUrl, {
+    res = await fetch(gasUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'text/plain;charset=utf-8',
       },
       body: JSON.stringify({
         action,
-        apiKey: state.apiKey,
+        apiKey: state.apiKey || DEFAULT_API_KEY,
         idToken: token,
         payload,
       }),
@@ -1397,15 +1327,12 @@ function setupCryptoAndSettings() {
   document.getElementById('settings-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const gasUrl = document.getElementById('settings-gas-url').value.trim();
-    const apiKey = document.getElementById('settings-api-key').value.trim();
-    if (!gasUrl || !apiKey) {
-      showToast('URL dan API_SECRET_KEY wajib diisi.', 'error');
+    if (!gasUrl) {
+      showToast('URL Apps Script wajib diisi.', 'error');
       return;
     }
     state.gasUrl = gasUrl;
-    state.apiKey = apiKey;
     localStorage.setItem(STORAGE_KEYS.GAS_URL, gasUrl);
-    localStorage.setItem(STORAGE_KEYS.API_KEY, apiKey);
     showToast('Pengaturan disimpan. Menyinkronkan ulang...', 'info');
     await syncAllData({ silent: false });
   });
@@ -1455,8 +1382,7 @@ function renderCryptoSection() {
 }
 
 function renderSettingsValues() {
-  document.getElementById('settings-gas-url').value = state.gasUrl;
-  document.getElementById('settings-api-key').value = state.apiKey;
+  document.getElementById('settings-gas-url').value = state.gasUrl || DEFAULT_GAS_URL;
 }
 
 /* ==========================================================================

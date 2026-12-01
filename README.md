@@ -33,11 +33,9 @@ Keuangan-Apps/
    - `Catatan Migrasi` (tidak diubah aplikasi)
 2. Di Google Sheets, klik menu **Extensions** → **Apps Script**.
 3. Hapus isi default di `Code.gs`, lalu salin-tempel seluruh isi file [`backend/Code.gs`](backend/Code.gs).
-4. **Atur `API_SECRET_KEY`** (pilih salah satu cara):
-   - **Cara yang disarankan:** Di Apps Script, buka **Project Settings** (ikon roda gigi) → **Script Properties** → **Add script property**:
-     - Property: `API_SECRET_KEY`
-     - Value: masukkan secret key rahasia Anda (misal string acak panjang).
-   - Atau ubah konstanta `DEFAULT_API_SECRET` di baris atas `Code.gs`.
+4. *(Opsional)* **Atur `API_SECRET_KEY`** jika ingin validasi tambahan di luar Google Sign-In:
+   - Di Apps Script, buka **Project Settings** (ikon roda gigi) → **Script Properties** → **Add script property** dengan Property `API_SECRET_KEY`.
+   - Jika dikosongkan (`DEFAULT_API_SECRET = ''`), keamanan tetap dijaga lewat verifikasi token Google Sign-In terhadap `EMAIL_1` / `EMAIL_2`.
 5. Klik **Deploy** → **New deployment**:
    - Select type: **Web app**
    - Execute as: **Me**
@@ -77,11 +75,8 @@ Agar tombol **Sign in with Google** berjalan di domain Cloudflare Pages Anda:
 
 ## 4. Penggunaan Pertama Kali
 
-1. Buka URL aplikasi Cloudflare Pages di browser HP / Desktop.
-2. Klik **⚙️ Pengaturan Backend Apps Script**, masukkan:
-   - **URL Web App Google Apps Script**
-   - **API_SECRET_KEY**
-3. Klik **Simpan & Hubungkan Backend**, lalu login menggunakan tombol **Sign in with Google** dengan email yang terdaftar di `EMAIL_1` atau `EMAIL_2`.
-4. Untuk meng-install sebagai aplikasi di HP (PWA):
+1. Buka URL aplikasi di browser HP / Desktop.
+2. Langsung login menggunakan tombol **Sign in with Google** dengan email yang terdaftar di `EMAIL_1` atau `EMAIL_2`.
+3. Untuk meng-install sebagai aplikasi di HP (PWA):
    - **Android (Chrome):** Klik tombol **Install App** di header atau menu Chrome → *Add to Home screen*.
    - **iOS (Safari):** Ketuk ikon *Share* → *Add to Home Screen*.
