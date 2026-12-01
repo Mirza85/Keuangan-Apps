@@ -1,0 +1,703 @@
+<!DOCTYPE html>
+<html lang="id" class="antialiased">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#059669" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Keuangan Apps" />
+  <title>Keuangan Apps — Pencatatan Keuangan Keluarga</title>
+
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
+  <link rel="apple-touch-icon" href="./icons/icon-192.png" />
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+
+  <script>
+    // Terapkan tema sebelum render untuk mencegah flash
+    (function () {
+      try {
+        var saved = localStorage.getItem('keuangan_theme');
+        var prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+        if (saved === 'dark' || (!saved && prefersDark)) {
+          document.documentElement.classList.add('dark');
+        }
+      } catch (e) {}
+    })();
+  </script>
+
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          colors: {
+            brand: {
+              50: '#ecfdf5',
+              100: '#d1fae5',
+              500: '#10b981',
+              600: '#059669',
+              700: '#047857',
+              900: '#064e3b'
+            }
+          }
+        }
+      }
+    };
+  </script>
+
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body class="bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 min-h-screen transition-colors duration-200">
+
+  <!-- Global Loading Overlay -->
+  <div id="global-loader" class="hidden fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl px-6 py-5 shadow-2xl flex items-center gap-4 max-w-xs w-full">
+      <div class="w-7 h-7 border-[3px] border-emerald-500 border-t-transparent rounded-full animate-spin shrink-0"></div>
+      <div>
+        <p id="loader-title" class="text-sm font-semibold">Memproses...</p>
+        <p id="loader-subtitle" class="text-xs text-slate-500 dark:text-slate-400">Menghubungkan ke Google Sheets</p>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toast-container" class="fixed top-4 right-4 left-4 md:left-auto md:w-96 z-50 flex flex-col gap-2 pointer-events-none"></div>
+
+  <!-- ==================== AUTH / SETUP SCREEN ==================== -->
+  <div id="auth-screen" class="min-h-screen flex items-center justify-center p-4 bg-gradient-to-br from-emerald-50 via-slate-50 to-teal-50 dark:from-slate-950 dark:via-slate-900 dark:to-emerald-950/30">
+    <div class="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-3xl shadow-xl p-6 sm:p-8 space-y-6">
+      <div class="flex items-center justify-between">
+        <div class="flex items-center gap-3">
+          <img src="./icons/icon.svg" alt="Keuangan Apps" class="w-11 h-11 rounded-2xl shadow-sm" />
+          <div>
+            <h1 class="text-xl font-bold tracking-tight">Keuangan Apps</h1>
+            <p class="text-xs text-slate-500 dark:text-slate-400">Pencatatan Keuangan Keluarga</p>
+          </div>
+        </div>
+        <button type="button" data-theme-toggle class="p-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 transition" title="Ganti Tema">
+          <span class="theme-icon-sun hidden dark:inline">☀️</span>
+          <span class="theme-icon-moon inline dark:hidden">🌙</span>
+        </button>
+      </div>
+
+      <div class="p-4 rounded-2xl bg-emerald-50/80 dark:bg-emerald-950/40 border border-emerald-200/70 dark:border-emerald-800/60 text-sm text-emerald-900 dark:text-emerald-200">
+        Masuk menggunakan akun Google terdaftar (<strong>EMAIL_1</strong> / <strong>EMAIL_2</strong> di sheet <code>Config</code>).
+      </div>
+
+      <!-- Koneksi Apps Script -->
+      <div class="space-y-3">
+        <button type="button" id="toggle-auth-config-btn" class="w-full flex items-center justify-between text-xs font-semibold text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800/80 px-3.5 py-2.5 rounded-xl">
+          <span>⚙️ Pengaturan Backend Apps Script</span>
+          <span id="auth-config-status" class="text-amber-600 dark:text-amber-400">Belum diatur</span>
+        </button>
+
+        <form id="auth-config-form" class="space-y-3 pt-1">
+          <div>
+            <label class="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">URL Web App Google Apps Script</label>
+            <input type="url" id="auth-gas-url" required placeholder="https://script.google.com/macros/s/.../exec"
+              class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500" />
+          </div>
+          <div>
+            <label class="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">API_SECRET_KEY</label>
+            <input type="password" id="auth-api-key" required placeholder="Masukkan API_SECRET_KEY"
+              class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500" />
+          </div>
+          <button type="submit" class="w-full py-2.5 px-4 rounded-xl bg-slate-900 dark:bg-slate-700 text-white text-sm font-semibold hover:bg-slate-800 dark:hover:bg-slate-600 transition">
+            Simpan & Hubungkan Backend
+          </button>
+        </form>
+      </div>
+
+      <!-- Google Sign-In Container -->
+      <div class="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-3">
+        <div id="gsi-button-container" class="flex justify-center min-h-[44px]"></div>
+        <p id="auth-error-msg" class="hidden text-xs text-center text-rose-600 dark:text-rose-400 font-medium bg-rose-50 dark:bg-rose-950/40 p-2.5 rounded-xl"></p>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MAIN APP SHELL ==================== -->
+  <div id="app-shell" class="hidden min-h-screen flex flex-col md:flex-row">
+
+    <!-- Desktop Sidebar -->
+    <aside class="hidden md:flex md:w-64 md:flex-col md:fixed md:inset-y-0 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 z-30">
+      <div class="p-5 flex items-center gap-3 border-b border-slate-100 dark:border-slate-800">
+        <img src="./icons/icon.svg" alt="Logo" class="w-9 h-9 rounded-xl" />
+        <div>
+          <h1 class="font-bold text-base leading-tight">Keuangan Apps</h1>
+          <p id="sidebar-year" class="text-xs text-slate-500 dark:text-slate-400">Pembukuan 2026</p>
+        </div>
+      </div>
+
+      <nav class="flex-1 p-3 space-y-1.5">
+        <button type="button" data-tab="dashboard" class="sidebar-item active w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition">
+          <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 13h8V3H3v10zm0 8h8v-6H3v6zm10 0h8V11h-8v10zm0-18v6h8V3h-8z"/></svg>
+          Dashboard
+        </button>
+        <button type="button" data-tab="transaksi" class="sidebar-item w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition">
+          <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 4v16m8-8H4"/></svg>
+          Transaksi
+        </button>
+        <button type="button" data-tab="piutang" class="sidebar-item w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition">
+          <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M17 9V7a5 5 0 00-10 0v2m-2 0h14a2 2 0 012 2v7a2 2 0 01-2 2H5a2 2 0 01-2-2v-7a2 2 0 012-2z"/></svg>
+          Hutang & Piutang
+        </button>
+        <button type="button" data-tab="kripto" class="sidebar-item w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition">
+          <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M13 10V3L4 14h7v7l9-11h-7z"/></svg>
+          Kripto & Pengaturan
+        </button>
+      </nav>
+
+      <div class="p-4 border-t border-slate-100 dark:border-slate-800 space-y-3">
+        <div class="flex items-center gap-2.5">
+          <img id="sidebar-avatar" src="./icons/icon.svg" alt="Avatar" class="w-9 h-9 rounded-full object-cover bg-slate-200 dark:bg-slate-700" />
+          <div class="min-w-0 flex-1">
+            <p id="sidebar-user-name" class="text-sm font-semibold truncate">-</p>
+            <p id="sidebar-user-email" class="text-[11px] text-slate-500 dark:text-slate-400 truncate">-</p>
+          </div>
+        </div>
+        <div class="flex gap-2">
+          <button type="button" data-theme-toggle class="flex-1 py-2 px-3 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold hover:bg-slate-200 dark:hover:bg-slate-700 transition">
+            <span class="theme-icon-sun hidden dark:inline">☀️ Terang</span>
+            <span class="theme-icon-moon inline dark:hidden">🌙 Gelap</span>
+          </button>
+          <button type="button" id="sidebar-sync-btn" class="py-2 px-3 rounded-xl bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 transition" title="Sinkronisasi">
+            🔄
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Area -->
+    <div class="flex-1 md:pl-64 flex flex-col min-w-0">
+      <!-- Top Mobile Header -->
+      <header class="sticky top-0 z-20 bg-white/85 dark:bg-slate-900/85 backdrop-blur-md border-b border-slate-200/80 dark:border-slate-800 px-4 py-3 flex items-center justify-between md:px-8">
+        <div class="flex items-center gap-2.5 min-w-0">
+          <img src="./icons/icon.svg" alt="Logo" class="w-8 h-8 rounded-xl md:hidden" />
+          <div class="min-w-0">
+            <div class="flex items-center gap-2">
+              <h2 id="header-title" class="font-bold text-base sm:text-lg truncate">Dashboard</h2>
+              <span id="user-role-badge" class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-100 text-emerald-800 dark:bg-emerald-900/60 dark:text-emerald-300">
+                -
+              </span>
+            </div>
+            <p id="sync-status-text" class="text-[11px] text-slate-500 dark:text-slate-400 truncate">Menunggu sinkronisasi...</p>
+          </div>
+        </div>
+
+        <div class="flex items-center gap-2">
+          <button type="button" id="install-pwa-btn" class="hidden px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 transition">
+            Install App
+          </button>
+          <button type="button" id="header-sync-btn" class="p-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700 transition" title="Sinkronisasi Data">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
+          </button>
+          <button type="button" data-theme-toggle class="md:hidden p-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200">
+            <span class="theme-icon-sun hidden dark:inline text-sm">☀️</span>
+            <span class="theme-icon-moon inline dark:hidden text-sm">🌙</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Tab Panels Container -->
+      <main class="flex-1 px-4 py-5 md:px-8 max-w-6xl w-full mx-auto main-content-pad space-y-6">
+
+        <!-- ==================== TAB 1: DASHBOARD ==================== -->
+        <section id="tab-dashboard" class="tab-panel space-y-6">
+          <!-- Summary Cards -->
+          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
+            <div class="sm:col-span-2 lg:col-span-1 rounded-2xl p-4 bg-gradient-to-br from-emerald-600 to-teal-700 text-white shadow-md">
+              <p class="text-xs font-medium text-emerald-100">Total Saldo Likuid</p>
+              <p id="card-total-likuid" class="text-xl font-extrabold mt-1 tabular-nums">Rp 0</p>
+              <p class="text-[11px] text-emerald-100/85 mt-1">Seluruh dompet aktif</p>
+            </div>
+
+            <div class="rounded-2xl p-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm">
+              <p class="text-xs font-medium text-slate-500 dark:text-slate-400">Saldo Bebas Pakai</p>
+              <p id="card-saldo-bebas" class="text-lg font-bold mt-1 tabular-nums text-emerald-600 dark:text-emerald-400">Rp 0</p>
+              <p id="card-dana-darurat-note" class="text-[11px] text-slate-400 mt-1">Dana darurat: Rp 0</p>
+            </div>
+
+            <div class="rounded-2xl p-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm">
+              <p class="text-xs font-medium text-slate-500 dark:text-slate-400">Piutang Belum Lunas</p>
+              <p id="card-total-piutang" class="text-lg font-bold mt-1 tabular-nums text-sky-600 dark:text-sky-400">Rp 0</p>
+              <p class="text-[11px] text-slate-400 mt-1">Hak tagih kita</p>
+            </div>
+
+            <div class="rounded-2xl p-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm">
+              <p class="text-xs font-medium text-slate-500 dark:text-slate-400">Hutang Belum Lunas</p>
+              <p id="card-total-hutang" class="text-lg font-bold mt-1 tabular-nums text-rose-600 dark:text-rose-400">Rp 0</p>
+              <p class="text-[11px] text-slate-400 mt-1">Kewajiban bayar</p>
+            </div>
+
+            <div class="rounded-2xl p-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm">
+              <p class="text-xs font-medium text-slate-500 dark:text-slate-400">Total Aset Kripto</p>
+              <p id="card-total-kripto" class="text-lg font-bold mt-1 tabular-nums text-amber-600 dark:text-amber-400">Rp 0</p>
+              <p class="text-[11px] text-slate-400 mt-1">Estimasi nilai IDR</p>
+            </div>
+          </div>
+
+          <!-- Saldo Per Dompet -->
+          <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4">
+            <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+              <div>
+                <h3 class="text-base font-bold">Saldo Per Dompet</h3>
+                <p id="wallet-subtotal-text" class="text-xs text-slate-500 dark:text-slate-400">Menampilkan semua dompet aktif</p>
+              </div>
+              <div id="wallet-owner-filters" class="inline-flex p-1 rounded-xl bg-slate-100 dark:bg-slate-800 self-start">
+                <!-- Diisi dinamis: Semua, Mirza, Fira -->
+              </div>
+            </div>
+            <div id="wallet-cards-grid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3"></div>
+          </div>
+
+          <!-- Grafik Pengeluaran -->
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4">
+              <div class="flex items-center justify-between gap-2">
+                <div>
+                  <h3 class="text-base font-bold">Pengeluaran per Kategori</h3>
+                  <p id="chart-cat-subtitle" class="text-xs text-slate-500 dark:text-slate-400">Bulan berjalan</p>
+                </div>
+                <input type="month" id="dashboard-month-picker" class="px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-semibold" />
+              </div>
+              <div class="relative h-64">
+                <canvas id="chart-category"></canvas>
+              </div>
+              <div id="chart-category-empty" class="hidden text-center py-10 text-xs text-slate-400">Belum ada pengeluaran pada bulan ini.</div>
+            </div>
+
+            <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4">
+              <div>
+                <h3 class="text-base font-bold">Kebutuhan vs Keinginan</h3>
+                <p class="text-xs text-slate-500 dark:text-slate-400">Perbandingan kelompok pengeluaran bulan terpilih</p>
+              </div>
+              <div class="relative h-52">
+                <canvas id="chart-needs-wants"></canvas>
+              </div>
+              <div id="needs-wants-breakdown" class="grid grid-cols-2 gap-2.5 text-xs"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== TAB 2: TRANSAKSI ==================== -->
+        <section id="tab-transaksi" class="tab-panel hidden space-y-6">
+          <!-- Form Input Cepat -->
+          <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-6 shadow-sm space-y-4">
+            <div class="flex items-center justify-between">
+              <h3 class="text-base font-bold">Catat Transaksi Baru</h3>
+              <span class="text-xs text-slate-500 dark:text-slate-400">Otomatis tersimpan ke Sheets</span>
+            </div>
+
+            <!-- Segmented Control Jenis -->
+            <div class="grid grid-cols-3 p-1 rounded-2xl bg-slate-100 dark:bg-slate-800 gap-1" id="tx-type-segment">
+              <button type="button" data-tx-type="Keluar" class="tx-type-btn py-2.5 rounded-xl text-sm font-bold transition bg-rose-600 text-white shadow-sm">
+                Keluar
+              </button>
+              <button type="button" data-tx-type="Masuk" class="tx-type-btn py-2.5 rounded-xl text-sm font-bold transition text-slate-600 dark:text-slate-300">
+                Masuk
+              </button>
+              <button type="button" data-tx-type="Transfer" class="tx-type-btn py-2.5 rounded-xl text-sm font-bold transition text-slate-600 dark:text-slate-300">
+                Transfer
+              </button>
+            </div>
+
+            <form id="tx-form" class="space-y-4">
+              <input type="hidden" id="tx-jenis" value="Keluar" />
+
+              <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">Tanggal</label>
+                  <input type="date" id="tx-tanggal" required class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm focus:ring-2 focus:ring-emerald-500 focus:outline-none" />
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">Oleh (Pemilik)</label>
+                  <select id="tx-oleh" required class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm focus:ring-2 focus:ring-emerald-500 focus:outline-none"></select>
+                </div>
+                <div>
+                  <label id="tx-dompet-label" class="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">Dompet</label>
+                  <select id="tx-dompet" required class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm focus:ring-2 focus:ring-emerald-500 focus:outline-none"></select>
+                </div>
+              </div>
+
+              <!-- Kategori (Masuk / Keluar) -->
+              <div id="tx-kategori-wrap">
+                <label class="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">Kategori</label>
+                <select id="tx-kategori" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm focus:ring-2 focus:ring-emerald-500 focus:outline-none"></select>
+              </div>
+
+              <!-- Transfer Target Fields -->
+              <div id="tx-transfer-wrap" class="hidden grid grid-cols-1 sm:grid-cols-3 gap-3 p-3.5 rounded-2xl bg-sky-50/70 dark:bg-sky-950/30 border border-sky-200/70 dark:border-sky-800/50">
+                <div>
+                  <label class="block text-xs font-semibold text-sky-900 dark:text-sky-300 mb-1">Tujuan Pemilik</label>
+                  <select id="tx-tujuan-pemilik" class="w-full px-3.5 py-2.5 rounded-xl border border-sky-200 dark:border-sky-800 bg-white dark:bg-slate-800 text-sm"></select>
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-sky-900 dark:text-sky-300 mb-1">Tujuan Dompet</label>
+                  <select id="tx-tujuan-dompet" class="w-full px-3.5 py-2.5 rounded-xl border border-sky-200 dark:border-sky-800 bg-white dark:bg-slate-800 text-sm"></select>
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-sky-900 dark:text-sky-300 mb-1">Biaya Admin (Rp)</label>
+                  <input type="text" inputmode="numeric" id="tx-biaya-admin" value="0" placeholder="0" class="w-full px-3.5 py-2.5 rounded-xl border border-sky-200 dark:border-sky-800 bg-white dark:bg-slate-800 text-sm tabular-nums rupiah-input" />
+                </div>
+              </div>
+
+              <!-- Nominal + Quick Buttons -->
+              <div>
+                <label class="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">Nominal (Rp)</label>
+                <div class="relative">
+                  <span class="absolute left-3.5 top-1/2 -translate-y-1/2 text-sm font-bold text-slate-400">Rp</span>
+                  <input type="text" inputmode="numeric" id="tx-nominal" required placeholder="0"
+                    class="w-full pl-11 pr-4 py-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-lg font-bold tabular-nums rupiah-input focus:ring-2 focus:ring-emerald-500 focus:outline-none" />
+                </div>
+                <div class="flex flex-wrap gap-1.5 mt-2">
+                  <button type="button" data-quick-add="10000" data-target="tx-nominal" class="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs font-semibold hover:bg-emerald-100 dark:hover:bg-emerald-900/50 transition">+10rb</button>
+                  <button type="button" data-quick-add="50000" data-target="tx-nominal" class="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs font-semibold hover:bg-emerald-100 dark:hover:bg-emerald-900/50 transition">+50rb</button>
+                  <button type="button" data-quick-add="100000" data-target="tx-nominal" class="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs font-semibold hover:bg-emerald-100 dark:hover:bg-emerald-900/50 transition">+100rb</button>
+                  <button type="button" data-quick-add="500000" data-target="tx-nominal" class="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs font-semibold hover:bg-emerald-100 dark:hover:bg-emerald-900/50 transition">+500rb</button>
+                  <button type="button" data-quick-reset="tx-nominal" class="px-2.5 py-1 rounded-lg bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 text-xs font-semibold">Reset</button>
+                </div>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">Keterangan</label>
+                  <input type="text" id="tx-keterangan" placeholder="Contoh: Belanja sayur, Gaji, dll" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm focus:ring-2 focus:ring-emerald-500 focus:outline-none" />
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">Pihak (Opsional)</label>
+                  <input type="text" id="tx-pihak" list="pihak-datalist" placeholder="Nama orang/pihak terkait" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm focus:ring-2 focus:ring-emerald-500 focus:outline-none" />
+                </div>
+              </div>
+
+              <button type="submit" class="w-full py-3 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm shadow-md shadow-emerald-600/20 transition">
+                Simpan Transaksi
+              </button>
+            </form>
+          </div>
+
+          <!-- Riwayat Transaksi -->
+          <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4">
+            <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+              <div>
+                <h3 class="text-base font-bold">Riwayat Transaksi</h3>
+                <p id="tx-count-label" class="text-xs text-slate-500 dark:text-slate-400">0 transaksi</p>
+              </div>
+              <button type="button" id="tx-reset-filter-btn" class="text-xs font-semibold text-emerald-600 dark:text-emerald-400 self-start sm:self-auto">
+                Reset Filter
+              </button>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+              <input type="search" id="filter-tx-search" placeholder="Cari keterangan / kategori..." class="px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs focus:ring-2 focus:ring-emerald-500 focus:outline-none" />
+              <select id="filter-tx-month" class="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs"></select>
+              <select id="filter-tx-oleh" class="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs"></select>
+              <select id="filter-tx-dompet" class="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs"></select>
+            </div>
+
+            <div id="tx-list" class="divide-y divide-slate-100 dark:divide-slate-800"></div>
+
+            <div id="tx-load-more-wrap" class="hidden pt-2 text-center">
+              <button type="button" id="tx-load-more-btn" class="px-4 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold hover:bg-slate-200 dark:hover:bg-slate-700 transition">
+                Muat Lebih Banyak
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== TAB 3: HUTANG & PIUTANG ==================== -->
+        <section id="tab-piutang" class="tab-panel hidden space-y-6">
+          <!-- Ringkasan Piutang vs Hutang -->
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            <div class="rounded-2xl p-4 sm:p-5 bg-white dark:bg-slate-900 border border-sky-200/80 dark:border-sky-900/60 shadow-sm">
+              <div class="flex items-center justify-between">
+                <span class="text-xs font-bold uppercase tracking-wider text-sky-600 dark:text-sky-400">Piutang (Orang berhutang ke kita)</span>
+                <span id="debt-piutang-count" class="text-xs px-2 py-0.5 rounded-full bg-sky-100 dark:bg-sky-900/50 text-sky-700 dark:text-sky-300 font-semibold">0 aktif</span>
+              </div>
+              <p id="debt-piutang-total" class="text-2xl font-extrabold mt-2 tabular-nums text-sky-600 dark:text-sky-400">Rp 0</p>
+            </div>
+
+            <div class="rounded-2xl p-4 sm:p-5 bg-white dark:bg-slate-900 border border-rose-200/80 dark:border-rose-900/60 shadow-sm">
+              <div class="flex items-center justify-between">
+                <span class="text-xs font-bold uppercase tracking-wider text-rose-600 dark:text-rose-400">Hutang (Kita berhutang ke orang)</span>
+                <span id="debt-hutang-count" class="text-xs px-2 py-0.5 rounded-full bg-rose-100 dark:bg-rose-900/50 text-rose-700 dark:text-rose-300 font-semibold">0 aktif</span>
+              </div>
+              <p id="debt-hutang-total" class="text-2xl font-extrabold mt-2 tabular-nums text-rose-600 dark:text-rose-400">Rp 0</p>
+            </div>
+          </div>
+
+          <!-- Form Tambah Hutang / Piutang Baru -->
+          <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-6 shadow-sm space-y-4">
+            <h3 class="text-base font-bold">Catat Hutang / Piutang Baru</h3>
+
+            <div class="grid grid-cols-2 p-1 rounded-2xl bg-slate-100 dark:bg-slate-800 gap-1" id="debt-type-segment">
+              <button type="button" data-debt-type="Piutang" class="debt-type-btn py-2.5 rounded-xl text-sm font-bold transition bg-sky-600 text-white shadow-sm">
+                Piutang (Pinjamkan)
+              </button>
+              <button type="button" data-debt-type="Hutang" class="debt-type-btn py-2.5 rounded-xl text-sm font-bold transition text-slate-600 dark:text-slate-300">
+                Hutang (Pinjam)
+              </button>
+            </div>
+
+            <form id="debt-form" class="space-y-4">
+              <input type="hidden" id="debt-jenis" value="Piutang" />
+
+              <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">Nama Orang / Pihak</label>
+                  <input type="text" id="debt-nama" list="pihak-datalist" required placeholder="Contoh: Ka Ian, Mas Igun..." class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm focus:ring-2 focus:ring-emerald-500 focus:outline-none" />
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">Tanggal</label>
+                  <input type="date" id="debt-tanggal" required class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm focus:ring-2 focus:ring-emerald-500 focus:outline-none" />
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">Oleh</label>
+                  <select id="debt-oleh" required class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"></select>
+                </div>
+              </div>
+
+              <div>
+                <label class="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">Nominal (Rp)</label>
+                <div class="relative">
+                  <span class="absolute left-3.5 top-1/2 -translate-y-1/2 text-sm font-bold text-slate-400">Rp</span>
+                  <input type="text" inputmode="numeric" id="debt-nominal" required placeholder="0" class="w-full pl-11 pr-4 py-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-lg font-bold tabular-nums rupiah-input focus:ring-2 focus:ring-emerald-500 focus:outline-none" />
+                </div>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">Ubah Saldo Dompet?</label>
+                  <select id="debt-ubah-saldo" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm">
+                    <option value="Ya">Ya (Memengaruhi saldo)</option>
+                    <option value="Tidak">Tidak (Catatan saja)</option>
+                  </select>
+                </div>
+                <div id="debt-dompet-wrap">
+                  <label class="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">Dompet Terkait</label>
+                  <select id="debt-dompet" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"></select>
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">Keterangan</label>
+                  <input type="text" id="debt-keterangan" placeholder="Opsional" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm" />
+                </div>
+              </div>
+
+              <button type="submit" class="w-full py-3 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm shadow-md shadow-emerald-600/20 transition">
+                Simpan Hutang / Piutang
+              </button>
+            </form>
+          </div>
+
+          <!-- Daftar Hutang & Piutang -->
+          <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4">
+            <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+              <h3 class="text-base font-bold">Daftar Hutang & Piutang</h3>
+              <div class="flex flex-wrap gap-2">
+                <select id="filter-debt-type" class="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-semibold">
+                  <option value="ALL">Semua Jenis</option>
+                  <option value="Piutang">Piutang</option>
+                  <option value="Hutang">Hutang</option>
+                </select>
+                <select id="filter-debt-status" class="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-semibold">
+                  <option value="Belum lunas">Belum lunas</option>
+                  <option value="ALL">Semua Status</option>
+                  <option value="Lunas">Lunas</option>
+                </select>
+              </div>
+            </div>
+
+            <div id="debt-list" class="space-y-3"></div>
+          </div>
+        </section>
+
+        <!-- ==================== TAB 4: KRIPTO & PENGATURAN ==================== -->
+        <section id="tab-kripto" class="tab-panel hidden space-y-6">
+          <!-- Portofolio Kripto -->
+          <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-6 shadow-sm space-y-4">
+            <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+              <div>
+                <h3 class="text-base font-bold">Portofolio Aset Kripto</h3>
+                <p id="crypto-updated-label" class="text-xs text-slate-500 dark:text-slate-400">Terakhir diperbarui: -</p>
+              </div>
+              <button type="button" id="refresh-crypto-btn" class="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold shadow-sm transition">
+                <span>🔄</span> Refresh Harga CoinGecko
+              </button>
+            </div>
+
+            <div class="p-4 rounded-2xl bg-gradient-to-r from-amber-500/15 via-orange-500/10 to-transparent border border-amber-500/20 flex items-center justify-between">
+              <span class="text-xs font-semibold text-slate-600 dark:text-slate-300">Total Nilai Portofolio (IDR)</span>
+              <span id="crypto-total-value" class="text-xl font-extrabold tabular-nums text-amber-600 dark:text-amber-400">Rp 0</span>
+            </div>
+
+            <div class="overflow-x-auto">
+              <table class="w-full text-left text-sm">
+                <thead>
+                  <tr class="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
+                    <th class="py-2.5 pr-3 font-semibold">Koin</th>
+                    <th class="py-2.5 px-3 font-semibold text-right">Jumlah</th>
+                    <th class="py-2.5 px-3 font-semibold text-right">Harga IDR</th>
+                    <th class="py-2.5 pl-3 font-semibold text-right">Nilai IDR</th>
+                  </tr>
+                </thead>
+                <tbody id="crypto-table-body" class="divide-y divide-slate-100 dark:divide-slate-800"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Pengaturan Koneksi & Sinkronisasi -->
+          <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-6 shadow-sm space-y-5">
+            <div class="flex items-center justify-between">
+              <div>
+                <h3 class="text-base font-bold">Pengaturan & Akun</h3>
+                <p class="text-xs text-slate-500 dark:text-slate-400">Konfigurasi disimpan di localStorage browser</p>
+              </div>
+              <button type="button" id="logout-btn" class="px-3.5 py-2 rounded-xl bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 text-xs font-bold hover:bg-rose-100 transition">
+                Keluar Akun
+              </button>
+            </div>
+
+            <div class="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/70 flex items-center gap-3">
+              <img id="settings-avatar" src="./icons/icon.svg" alt="Avatar" class="w-10 h-10 rounded-full bg-slate-200 dark:bg-slate-700" />
+              <div class="min-w-0 flex-1">
+                <p id="settings-user-name" class="text-sm font-bold truncate">-</p>
+                <p id="settings-user-email" class="text-xs text-slate-500 dark:text-slate-400 truncate">-</p>
+              </div>
+              <span id="settings-user-oleh" class="px-2.5 py-1 rounded-full text-xs font-bold bg-emerald-100 dark:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300">-</span>
+            </div>
+
+            <form id="settings-form" class="space-y-3">
+              <div>
+                <label class="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">URL Web App Google Apps Script</label>
+                <input type="url" id="settings-gas-url" required class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm" />
+              </div>
+              <div>
+                <label class="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">API_SECRET_KEY</label>
+                <input type="password" id="settings-api-key" required class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm" />
+              </div>
+              <div class="flex flex-col sm:flex-row gap-2.5 pt-1">
+                <button type="submit" class="flex-1 py-2.5 px-4 rounded-xl bg-slate-900 dark:bg-slate-700 text-white text-xs font-bold hover:bg-slate-800 transition">
+                  Simpan Pengaturan
+                </button>
+                <button type="button" id="settings-resync-btn" class="flex-1 py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition">
+                  🔄 Sinkronisasi Ulang Data
+                </button>
+                <button type="button" id="settings-clear-cache-btn" class="py-2.5 px-4 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-bold hover:bg-slate-200 dark:hover:bg-slate-700 transition">
+                  Bersihkan Cache
+                </button>
+              </div>
+            </form>
+          </div>
+        </section>
+
+      </main>
+    </div>
+
+    <!-- Mobile Bottom Navigation -->
+    <nav class="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 bottom-nav grid grid-cols-4">
+      <button type="button" data-tab="dashboard" class="nav-item active flex flex-col items-center justify-center py-2 gap-0.5 text-slate-500 dark:text-slate-400">
+        <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 13h8V3H3v10zm0 8h8v-6H3v6zm10 0h8V11h-8v10zm0-18v6h8V3h-8z"/></svg>
+        <span class="text-[10px] font-semibold">Dashboard</span>
+      </button>
+      <button type="button" data-tab="transaksi" class="nav-item flex flex-col items-center justify-center py-2 gap-0.5 text-slate-500 dark:text-slate-400">
+        <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 4v16m8-8H4"/></svg>
+        <span class="text-[10px] font-semibold">Transaksi</span>
+      </button>
+      <button type="button" data-tab="piutang" class="nav-item flex flex-col items-center justify-center py-2 gap-0.5 text-slate-500 dark:text-slate-400">
+        <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M17 9V7a5 5 0 00-10 0v2m-2 0h14a2 2 0 012 2v7a2 2 0 01-2 2H5a2 2 0 01-2-2v-7a2 2 0 012-2z"/></svg>
+        <span class="text-[10px] font-semibold">Hutang</span>
+      </button>
+      <button type="button" data-tab="kripto" class="nav-item flex flex-col items-center justify-center py-2 gap-0.5 text-slate-500 dark:text-slate-400">
+        <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"/><path stroke-linecap="round" stroke-linejoin="round" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"/></svg>
+        <span class="text-[10px] font-semibold">Kripto</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- ==================== MODAL: PEMBAYARAN HUTANG / PIUTANG ==================== -->
+  <div id="payment-modal" class="hidden fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
+    <div class="w-full sm:max-w-md bg-white dark:bg-slate-900 rounded-t-3xl sm:rounded-3xl border border-slate-200 dark:border-slate-800 shadow-2xl p-5 sm:p-6 space-y-4">
+      <div class="flex items-center justify-between">
+        <div>
+          <h3 class="text-base font-bold">Catat Bayar / Cicil</h3>
+          <p id="pay-modal-subtitle" class="text-xs text-slate-500 dark:text-slate-400">-</p>
+        </div>
+        <button type="button" id="close-payment-modal" class="p-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-500 hover:text-slate-700">✕</button>
+      </div>
+
+      <form id="payment-form" class="space-y-3.5">
+        <input type="hidden" id="pay-induk" />
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">Tanggal</label>
+            <input type="date" id="pay-tanggal" required class="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm" />
+          </div>
+          <div>
+            <label class="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">Oleh</label>
+            <select id="pay-oleh" required class="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"></select>
+          </div>
+        </div>
+
+        <div>
+          <div class="flex items-center justify-between mb-1">
+            <label class="text-xs font-semibold text-slate-600 dark:text-slate-400">Nominal Bayar (Rp)</label>
+            <button type="button" id="pay-fill-sisa-btn" class="text-xs font-bold text-emerald-600 dark:text-emerald-400">Lunasi Sisa</button>
+          </div>
+          <input type="text" inputmode="numeric" id="pay-nominal" required class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-base font-bold tabular-nums rupiah-input" />
+        </div>
+
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">Ubah Saldo?</label>
+            <select id="pay-ubah-saldo" class="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm">
+              <option value="Ya">Ya</option>
+              <option value="Tidak">Tidak</option>
+            </select>
+          </div>
+          <div id="pay-dompet-wrap">
+            <label class="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">Dompet</label>
+            <select id="pay-dompet" class="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"></select>
+          </div>
+        </div>
+
+        <div>
+          <label class="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">Keterangan</label>
+          <input type="text" id="pay-keterangan" placeholder="Cicilan / pelunasan" class="w-full px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm" />
+        </div>
+
+        <button type="submit" class="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm transition">
+          Simpan Pembayaran
+        </button>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: DETAIL TRANSAKSI ==================== -->
+  <div id="tx-detail-modal" class="hidden fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
+    <div class="w-full sm:max-w-md bg-white dark:bg-slate-900 rounded-t-3xl sm:rounded-3xl border border-slate-200 dark:border-slate-800 shadow-2xl p-5 sm:p-6 space-y-4">
+      <div class="flex items-center justify-between">
+        <h3 class="text-base font-bold">Detail Transaksi</h3>
+        <button type="button" id="close-tx-detail-modal" class="p-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-500">✕</button>
+      </div>
+      <div id="tx-detail-body" class="space-y-2 text-sm"></div>
+      <div class="pt-2 flex gap-2">
+        <button type="button" id="tx-detail-delete-btn" class="w-full py-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 font-bold text-xs hover:bg-rose-100 transition">
+          Hapus Transaksi Ini
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <datalist id="pihak-datalist"></datalist>
+
+  <script src="./app.js" type="module"></script>
+</body>
+</html>
