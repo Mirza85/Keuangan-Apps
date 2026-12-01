@@ -905,7 +905,15 @@ function renderTransactionList() {
 
   document.getElementById('tx-count-label').textContent = `${filtered.length} transaksi ditemukan`;
 
-  const slice = filtered.slice(0, state.txLimit);
+  // Perpanjang slice hingga akhir tanggal terakhir yang tampil agar grup tanggal tidak terpotong
+  let endIdx = Math.min(state.txLimit, filtered.length);
+  if (endIdx > 0 && endIdx < filtered.length) {
+    const lastDate = filtered[endIdx - 1].tanggal;
+    while (endIdx < filtered.length && filtered[endIdx].tanggal === lastDate) {
+      endIdx++;
+    }
+  }
+  const slice = filtered.slice(0, endIdx);
   const listEl = document.getElementById('tx-list');
 
   if (slice.length === 0) {
@@ -914,36 +922,73 @@ function renderTransactionList() {
     return;
   }
 
-  listEl.innerHTML = slice
-    .map((t) => {
-      const isMasuk = t.jenis === 'Masuk';
-      const isTransfer = t.jenis === 'Transfer';
-      const sign = isMasuk ? '+' : isTransfer ? '' : '-';
-      const amountClass = isMasuk
-        ? 'text-emerald-600 dark:text-emerald-400'
-        : isTransfer
-        ? 'text-sky-600 dark:text-sky-400'
-        : 'text-rose-600 dark:text-rose-400';
+  // Kelompokkan transaksi per tanggal
+  const groups = [];
+  const groupMap = {};
+  slice.forEach((t) => {
+    const key = t.tanggal || 'Tanpa Tanggal';
+    if (!groupMap[key]) {
+      groupMap[key] = { tanggal: key, items: [], netTotal: 0 };
+      groups.push(groupMap[key]);
+    }
+    groupMap[key].items.push(t);
+    groupMap[key].netTotal += getTxNetImpact(t, oleh, dompet);
+  });
 
-      const title = isTransfer
-        ? `Transfer: ${t.dompet} (${t.oleh}) → ${t.tujuanDompet} (${t.tujuanPemilik})`
-        : t.kategori || t.jenis;
+  listEl.innerHTML = groups
+    .map((grp) => {
+      const net = grp.netTotal;
+      const netFormatted = net > 0 ? `+${formatCompactRp(net)}` : net < 0 ? `-${formatCompactRp(Math.abs(net))}` : formatCompactRp(0);
+      const netClass = net > 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-500 dark:text-slate-400';
 
-      const subParts = [t.tanggal, t.oleh, t.dompet || 'Tanpa Dompet'];
-      if (t.pihak) subParts.push(`Pihak: ${t.pihak}`);
+      const rowsHtml = grp.items
+        .map((t) => {
+          const isMasuk = t.jenis === 'Masuk';
+          const isTransfer = t.jenis === 'Transfer';
+          const barColor = isMasuk ? 'bg-emerald-500' : isTransfer ? 'bg-sky-500' : 'bg-amber-500';
+          const sign = isMasuk ? '+' : isTransfer ? '' : '-';
+          const amountClass = isMasuk
+            ? 'text-emerald-600 dark:text-emerald-400'
+            : isTransfer
+            ? 'text-sky-600 dark:text-sky-400'
+            : 'text-slate-900 dark:text-slate-100';
+
+          const title = isTransfer
+            ? t.keterangan || `Transfer → ${t.tujuanDompet}`
+            : t.keterangan || t.kategori || t.jenis;
+
+          const subParts = isTransfer
+            ? [`Transfer`, `${t.dompet} (${t.oleh}) → ${t.tujuanDompet} (${t.tujuanPemilik})`]
+            : [t.kategori, t.dompet || 'Tanpa Dompet', t.oleh, t.pihak].filter(Boolean);
+
+          return `
+            <button type="button" data-tx-id="${escapeHtml(t.id)}" class="w-full text-left py-2.5 px-2 flex items-center justify-between gap-3 hover:bg-slate-50 dark:hover:bg-slate-800/50 rounded-xl transition">
+              <div class="flex items-stretch gap-3 min-w-0 flex-1">
+                <span class="w-1 rounded-full ${barColor} shrink-0 my-0.5"></span>
+                <div class="min-w-0 flex-1">
+                  <p class="text-sm font-bold truncate">${escapeHtml(title)}</p>
+                  <p class="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">${escapeHtml(subParts.join(' • '))}</p>
+                </div>
+              </div>
+              <div class="text-right shrink-0">
+                <p class="text-sm font-extrabold tabular-nums ${amountClass}">${sign}${formatCompactRp(t.nominal)}</p>
+                ${t.biayaAdmin > 0 ? `<p class="text-[10px] text-slate-400 tabular-nums">Admin: ${formatCompactRp(t.biayaAdmin)}</p>` : ''}
+              </div>
+            </button>
+          `;
+        })
+        .join('');
 
       return `
-        <button type="button" data-tx-id="${escapeHtml(t.id)}" class="w-full text-left py-3 px-1 flex items-center justify-between gap-3 hover:bg-slate-50 dark:hover:bg-slate-800/50 rounded-xl transition">
-          <div class="min-w-0 flex-1">
-            <p class="text-sm font-bold truncate">${escapeHtml(title)}</p>
-            ${t.keterangan ? `<p class="text-xs text-slate-600 dark:text-slate-300 truncate">${escapeHtml(t.keterangan)}</p>` : ''}
-            <p class="text-[11px] text-slate-400 mt-0.5 truncate">${escapeHtml(subParts.join(' • '))}</p>
+        <div class="pt-2 first:pt-0">
+          <div class="flex items-center justify-between px-2 py-1.5 border-b border-slate-100 dark:border-slate-800/80 text-xs font-semibold">
+            <span class="text-slate-500 dark:text-slate-400">${escapeHtml(formatDateGroupLabel(grp.tanggal))}</span>
+            <span class="tabular-nums ${netClass}">${netFormatted}</span>
           </div>
-          <div class="text-right shrink-0">
-            <p class="text-sm font-extrabold tabular-nums ${amountClass}">${sign}${formatRupiah(t.nominal)}</p>
-            ${t.biayaAdmin > 0 ? `<p class="text-[10px] text-slate-400 tabular-nums">Admin: ${formatRupiah(t.biayaAdmin)}</p>` : ''}
+          <div class="divide-y divide-slate-100/70 dark:divide-slate-800/50">
+            ${rowsHtml}
           </div>
-        </button>
+        </div>
       `;
     })
     .join('');
@@ -956,7 +1001,24 @@ function renderTransactionList() {
     });
   });
 
-  document.getElementById('tx-load-more-wrap').classList.toggle('hidden', filtered.length <= state.txLimit);
+  document.getElementById('tx-load-more-wrap').classList.toggle('hidden', filtered.length <= endIdx);
+}
+
+function getTxNetImpact(t, olehFilter, dompetFilter) {
+  if (t.jenis === 'Masuk') return t.nominal - (t.biayaAdmin || 0);
+  if (t.jenis === 'Keluar') return -(t.nominal + (t.biayaAdmin || 0));
+  if (t.jenis === 'Transfer') {
+    let impact = -(t.biayaAdmin || 0);
+    if (dompetFilter !== 'ALL') {
+      if (t.dompet === dompetFilter) impact -= t.nominal;
+      if (t.tujuanDompet === dompetFilter) impact += t.nominal;
+    } else if (olehFilter !== 'ALL') {
+      if (t.oleh === olehFilter) impact -= t.nominal;
+      if (t.tujuanPemilik === olehFilter) impact += t.nominal;
+    }
+    return impact;
+  }
+  return 0;
 }
 
 function setupTxDetailModal() {
@@ -1471,6 +1533,21 @@ function formatMonthLabel(yyyyMm) {
   const names = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
   const idx = Number(m) - 1;
   return `${names[idx] || m} ${y}`;
+}
+
+function formatDateGroupLabel(yyyyMmDd) {
+  if (!yyyyMmDd || !/^\d{4}-\d{2}-\d{2}$/.test(yyyyMmDd)) return yyyyMmDd || 'Tanpa Tanggal';
+  const [y, m, d] = yyyyMmDd.split('-').map(Number);
+  const dt = new Date(y, m - 1, d);
+  const days = ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'];
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
+  const currentYear = new Date().getFullYear();
+  const base = `${days[dt.getDay()]}, ${d} ${months[m - 1]}`;
+  return y !== currentYear ? `${base} ${y}` : base;
+}
+
+function formatCompactRp(num) {
+  return `Rp${formatThousands(Math.abs(Math.round(Number(num) || 0)))}`;
 }
 
 function formatSyncTime(isoStr) {
