@@ -1,4 +1,4 @@
-const CACHE_NAME = 'keuangan-apps-v3';
+const CACHE_NAME = 'keuangan-apps-v4';
 const APP_SHELL_ASSETS = [
   './',
   './index.html',

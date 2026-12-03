@@ -14,6 +14,9 @@
 
 const DEFAULT_API_SECRET = '';
 const APP_TIMEZONE = 'Asia/Jakarta';
+const SESSION_IDLE_MS = 7 * 24 * 60 * 60 * 1000; // Auto logout jika tidak aktif 7 hari
+const SESSION_MAX_MS = 30 * 24 * 60 * 60 * 1000; // Wajib login ulang maksimal 30 hari
+const GEMINI_SCAN_MODEL = 'gemini-3.5-flash-lite';
 
 const SHEETS = Object.freeze({
   TRANSAKSI: 'Transaksi',
@@ -90,6 +93,7 @@ function doPost(e) {
     const action = String(body.action || '').trim();
     const apiKey = String(body.apiKey || '').trim();
     const idToken = String(body.idToken || '').trim();
+    const sessionToken = String(body.sessionToken || '').trim();
     const payload = body.payload || {};
 
     const ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -108,46 +112,50 @@ function doPost(e) {
       });
     }
 
-    const user = authenticateUser_(idToken, configMap);
+    const auth = authenticateRequest_(idToken, sessionToken, configMap);
+    const user = auth.user;
 
     switch (action) {
       case 'verifyAuth':
-        return jsonResponse_({
+        return jsonResponse_(attachSession_({
           ok: true,
           user: user,
           config: sanitizePublicConfig_(configMap),
-        });
+        }, auth));
 
       case 'getAllData':
-        return jsonResponse_({
+        return jsonResponse_(attachSession_({
           ok: true,
           ...buildAllData_(ss, configMap, user),
-        });
+        }, auth));
 
       case 'addTransaction':
         return withScriptLock_(function () {
-          return handleAddTransaction_(ss, configMap, user, payload);
+          return jsonResponse_(attachSession_(handleAddTransaction_(ss, configMap, user, payload), auth));
         });
 
       case 'deleteTransaction':
         return withScriptLock_(function () {
-          return handleDeleteTransaction_(ss, configMap, user, payload);
+          return jsonResponse_(attachSession_(handleDeleteTransaction_(ss, configMap, user, payload), auth));
         });
 
       case 'addDebt':
         return withScriptLock_(function () {
-          return handleAddDebt_(ss, configMap, user, payload);
+          return jsonResponse_(attachSession_(handleAddDebt_(ss, configMap, user, payload), auth));
         });
 
       case 'addDebtPayment':
         return withScriptLock_(function () {
-          return handleAddDebtPayment_(ss, configMap, user, payload);
+          return jsonResponse_(attachSession_(handleAddDebtPayment_(ss, configMap, user, payload), auth));
         });
 
       case 'refreshCrypto':
         return withScriptLock_(function () {
-          return handleRefreshCrypto_(ss, configMap, user);
+          return jsonResponse_(attachSession_(handleRefreshCrypto_(ss, configMap, user), auth));
         });
+
+      case 'scanReceipt':
+        return jsonResponse_(attachSession_(handleScanReceipt_(ss, configMap, user, payload), auth));
 
       default:
         throw appError_('BAD_REQUEST', 'Action POST tidak dikenal: ' + action);
@@ -180,12 +188,168 @@ function validateApiKey_(providedKey, configMap) {
   }
 }
 
+function authenticateRequest_(idToken, sessionToken, configMap) {
+  const now = Date.now();
+  if (idToken) {
+    const user = authenticateUser_(idToken, configMap);
+    const issuedAt = now;
+    const lastSeenAt = now;
+    return {
+      user: user,
+      sessionToken: signSessionToken_(user, issuedAt, lastSeenAt),
+      sessionMeta: {
+        issuedAt: issuedAt,
+        lastSeenAt: lastSeenAt,
+        idleExpiresAt: lastSeenAt + SESSION_IDLE_MS,
+        maxExpiresAt: issuedAt + SESSION_MAX_MS,
+      },
+    };
+  }
+
+  if (sessionToken) {
+    const verified = verifySessionToken_(sessionToken, configMap, now);
+    const refreshedToken = signSessionToken_(verified.user, verified.issuedAt, now);
+    return {
+      user: verified.user,
+      sessionToken: refreshedToken,
+      sessionMeta: {
+        issuedAt: verified.issuedAt,
+        lastSeenAt: now,
+        idleExpiresAt: now + SESSION_IDLE_MS,
+        maxExpiresAt: verified.issuedAt + SESSION_MAX_MS,
+      },
+    };
+  }
+
+  throw appError_('UNAUTHORIZED', 'Sesi login tidak ditemukan. Silakan login ulang dengan Google.');
+}
+
+function attachSession_(obj, auth) {
+  if (!auth) return obj;
+  obj.sessionToken = auth.sessionToken;
+  obj.sessionMeta = auth.sessionMeta;
+  return obj;
+}
+
+function getSessionSigningSecret_() {
+  const props = PropertiesService.getScriptProperties();
+  let secret = props.getProperty('SESSION_SECRET');
+  if (secret && String(secret).trim() !== '') {
+    return String(secret).trim();
+  }
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    secret = props.getProperty('SESSION_SECRET');
+    if (!secret || String(secret).trim() === '') {
+      secret = Utilities.getUuid() + '-' + Utilities.getUuid();
+      props.setProperty('SESSION_SECRET', secret);
+    }
+    return String(secret).trim();
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function base64UrlEncodeStr_(str) {
+  const bytes = Utilities.newBlob(String(str), 'application/json', 'p').getBytes();
+  return Utilities.base64EncodeWebSafe(bytes).replace(/=+$/, '');
+}
+
+function base64UrlEncodeBytes_(bytes) {
+  return Utilities.base64EncodeWebSafe(bytes).replace(/=+$/, '');
+}
+
+function signSessionToken_(user, issuedAt, lastSeenAt) {
+  const payloadObj = {
+    email: user.email,
+    oleh: user.oleh,
+    name: user.name || user.oleh,
+    picture: user.picture || '',
+    issuedAt: issuedAt,
+    lastSeenAt: lastSeenAt,
+  };
+  const payloadB64 = base64UrlEncodeStr_(JSON.stringify(payloadObj));
+  const sigBytes = Utilities.computeHmacSha256Signature(payloadB64, getSessionSigningSecret_());
+  const sigB64 = base64UrlEncodeBytes_(sigBytes);
+  return payloadB64 + '.' + sigB64;
+}
+
+function verifySessionToken_(token, configMap, nowMs) {
+  const parts = String(token || '').split('.');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+    throw appError_('INVALID_TOKEN', 'Format sesi login tidak valid. Silakan login ulang.');
+  }
+
+  const payloadB64 = parts[0];
+  const sigB64 = parts[1];
+  const expectedSigBytes = Utilities.computeHmacSha256Signature(payloadB64, getSessionSigningSecret_());
+  const expectedSigB64 = base64UrlEncodeBytes_(expectedSigBytes);
+
+  if (!timingSafeEqual_(sigB64, expectedSigB64)) {
+    throw appError_('INVALID_TOKEN', 'Tanda tangan sesi tidak valid. Silakan login ulang.');
+  }
+
+  let payload;
+  try {
+    const padded = payloadB64.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((payloadB64.length + 3) % 4);
+    const decoded = Utilities.newBlob(Utilities.base64Decode(padded)).getDataAsString('UTF-8');
+    payload = JSON.parse(decoded);
+  } catch (_e) {
+    throw appError_('INVALID_TOKEN', 'Data sesi tidak dapat dibaca. Silakan login ulang.');
+  }
+
+  const issuedAt = Number(payload.issuedAt || 0);
+  const lastSeenAt = Number(payload.lastSeenAt || 0);
+  if (!issuedAt || !lastSeenAt) {
+    throw appError_('INVALID_TOKEN', 'Metadata sesi tidak lengkap. Silakan login ulang.');
+  }
+
+  if (nowMs - issuedAt > SESSION_MAX_MS) {
+    throw appError_('SESSION_EXPIRED_MONTHLY', 'Sesi bulanan (30 hari) telah berakhir. Silakan login ulang dengan Google.');
+  }
+
+  if (nowMs - lastSeenAt > SESSION_IDLE_MS) {
+    throw appError_('SESSION_EXPIRED_IDLE', 'Sesi berakhir karena tidak aktif selama 7 hari. Silakan login ulang.');
+  }
+
+  const user = resolveAuthorizedUser_(
+    {
+      email: payload.email,
+      name: payload.name,
+      picture: payload.picture,
+    },
+    configMap
+  );
+
+  return {
+    user: user,
+    issuedAt: issuedAt,
+    lastSeenAt: lastSeenAt,
+  };
+}
+
+function timingSafeEqual_(a, b) {
+  const sa = String(a || '');
+  const sb = String(b || '');
+  if (sa.length !== sb.length) return false;
+  let diff = 0;
+  for (let i = 0; i < sa.length; i++) {
+    diff |= sa.charCodeAt(i) ^ sb.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
 function authenticateUser_(idToken, configMap) {
   if (!idToken) {
     throw appError_('UNAUTHORIZED', 'Token Google Sign-In tidak ditemukan. Silakan login ulang.');
   }
 
   const tokenInfo = verifyGoogleIdToken_(idToken, configMap);
+  return resolveAuthorizedUser_(tokenInfo, configMap);
+}
+
+function resolveAuthorizedUser_(tokenInfo, configMap) {
   const email = String(tokenInfo.email || '').trim().toLowerCase();
 
   const email1 = String(configMap.EMAIL_1 || '').trim().toLowerCase();
@@ -726,12 +890,12 @@ function handleAddTransaction_(ss, configMap, user, payload) {
   SpreadsheetApp.flush();
 
   const data = buildAllData_(ss, configMap, user);
-  return jsonResponse_({
+  return {
     ok: true,
     message: 'Transaksi ' + jenis + ' berhasil dicatat.',
     createdId: id,
     ...data,
-  });
+  };
 }
 
 function handleDeleteTransaction_(ss, configMap, user, payload) {
@@ -755,11 +919,11 @@ function handleDeleteTransaction_(ss, configMap, user, payload) {
   SpreadsheetApp.flush();
 
   const data = buildAllData_(ss, configMap, user);
-  return jsonResponse_({
+  return {
     ok: true,
     message: 'Transaksi ' + targetId + ' berhasil dihapus.',
     ...data,
-  });
+  };
 }
 
 function handleAddDebt_(ss, configMap, user, payload) {
@@ -819,12 +983,12 @@ function handleAddDebt_(ss, configMap, user, payload) {
   SpreadsheetApp.flush();
 
   const data = buildAllData_(ss, configMap, user);
-  return jsonResponse_({
+  return {
     ok: true,
     message: jenis + ' baru untuk ' + nama + ' berhasil dicatat.',
     createdId: id,
     ...data,
-  });
+  };
 }
 
 function handleAddDebtPayment_(ss, configMap, user, payload) {
@@ -907,12 +1071,12 @@ function handleAddDebtPayment_(ss, configMap, user, payload) {
   SpreadsheetApp.flush();
 
   const data = buildAllData_(ss, configMap, user);
-  return jsonResponse_({
+  return {
     ok: true,
     message: 'Pembayaran untuk ' + nama + ' berhasil dicatat (' + status + ').',
     createdId: id,
     ...data,
-  });
+  };
 }
 
 function handleRefreshCrypto_(ss, configMap, user) {
@@ -971,11 +1135,212 @@ function handleRefreshCrypto_(ss, configMap, user) {
   SpreadsheetApp.flush();
 
   const data = buildAllData_(ss, configMap, user);
-  return jsonResponse_({
+  return {
     ok: true,
     message: 'Harga ' + updatedCount + ' aset kripto berhasil diperbarui dari CoinGecko.',
     ...data,
+  };
+}
+
+function getConfiguredGeminiKey_(configMap) {
+  const propKey = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
+  if (propKey && String(propKey).trim() !== '') {
+    return String(propKey).trim();
+  }
+  if (configMap && configMap.GEMINI_API_KEY && String(configMap.GEMINI_API_KEY).trim() !== '') {
+    return String(configMap.GEMINI_API_KEY).trim();
+  }
+  return '';
+}
+
+/**
+ * Memindai screenshot nota / transaksi bank / e-wallet menggunakan Gemini Vision API.
+ */
+function handleScanReceipt_(ss, configMap, user, payload) {
+  const apiKey = getConfiguredGeminiKey_(configMap);
+  if (!apiKey) {
+    throw appError_(
+      'MISSING_GEMINI_KEY',
+      'GEMINI_API_KEY belum diatur. Tambahkan kunci gratis dari Google AI Studio di sheet Config (Kunci: GEMINI_API_KEY) atau Script Properties Apps Script.'
+    );
+  }
+
+  let base64Data = String(payload.imageBase64 || '').trim();
+  if (!base64Data) {
+    throw appError_('VALIDATION', 'Gambar screenshot nota tidak ditemukan.');
+  }
+  const dataPrefixIdx = base64Data.indexOf(',');
+  if (dataPrefixIdx !== -1) {
+    base64Data = base64Data.slice(dataPrefixIdx + 1);
+  }
+
+  const mimeType = String(payload.mimeType || 'image/jpeg').trim();
+  const tz = getTz_(ss);
+  const todayStr = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd');
+
+  const wallets = readWallets_(ss);
+  const categories = readCategories_(ss);
+  const walletNames = [];
+  for (let i = 0; i < wallets.length; i++) {
+    if (walletNames.indexOf(wallets[i].nama) === -1) {
+      walletNames.push(wallets[i].nama);
+    }
+  }
+  const keluarCats = categories
+    .filter(function (c) { return c.jenis === 'Keluar'; })
+    .map(function (c) { return c.nama; });
+  const masukCats = categories
+    .filter(function (c) { return c.jenis === 'Masuk'; })
+    .map(function (c) { return c.nama; });
+
+  const prompt = [
+    'Anda adalah asisten pencatatan keuangan keluarga Indonesia.',
+    'Analisis gambar screenshot transaksi bank/e-wallet/QRIS atau foto struk belanja ini.',
+    'Tanggal hari ini (fallback jika tidak ada tanggal di gambar): ' + todayStr + '.',
+    'Pengguna yang sedang login: ' + user.oleh + ' (opsi pemilik: ' + String(configMap.NAMA_1 || 'Mirza') + ', ' + String(configMap.NAMA_2 || 'Fira') + ').',
+    'Daftar nama Dompet aktif yang tersedia: ' + walletNames.join(', ') + '.',
+    'Petunjuk pencocokan dompet dari tampilan/logo/teks:',
+    '- Livin by Mandiri / Bank Mandiri / warna biru-kuning Mandiri -> "Livin"',
+    '- SeaBank / Shopee SeaBank / warna oranye SeaBank -> "Sea Bank"',
+    '- Bank Jago / Kantong Jago / warna kuning-ungu Jago -> "Bank Jago"',
+    '- ShopeePay / warna oranye Shopee -> "Shopee Pay"',
+    '- DANA / warna biru DANA -> "Dana"',
+    '- OrderKuota -> "Order Kuota"',
+    '- Struk kasir kertas / pembayaran tunai -> "Cash"',
+    'Daftar Kategori Keluar: ' + keluarCats.join(', ') + '.',
+    'Daftar Kategori Masuk: ' + masukCats.join(', ') + '.',
+    'Aturan ekstraksi:',
+    '1. "jenis": "Keluar" (pembelian, bayar QRIS, tagihan, top up keluar), "Masuk" (terima dana/refund), atau "Transfer" (kirim ke rekening sendiri).',
+    '2. "tanggal": format YYYY-MM-DD. Jika tahun tidak terlihat, gunakan tahun ' + todayStr.slice(0, 4) + '. Jika tanggal tidak terlihat sama sekali, pakai ' + todayStr + '.',
+    '3. "nominal": angka bulat Rupiah (tanpa titik/koma/Rp). Jika biaya admin dipisah di struk, pisahkan ke "biayaAdmin".',
+    '4. "biayaAdmin": angka bulat biaya admin jika ada di struk, selain itu 0.',
+    '5. "dompet": pilih tepat satu nama dari daftar Dompet aktif di atas, atau "" jika tidak bisa dikenali.',
+    '6. "kategoriSaran": pilih tepat satu kategori yang paling sesuai dari daftar Kategori di atas (kosong "" jika Transfer).',
+    '7. "keterangan": ringkasan singkat nama merchant/toko/keperluan (maksimal 60 karakter).',
+    '8. "pihak": nama toko/merchant/penerima jika relevan, atau "".',
+    'Balas HANYA JSON valid sesuai schema.'
+  ].join('\n');
+
+  const geminiUrl =
+    'https://generativelanguage.googleapis.com/v1beta/models/' +
+    encodeURIComponent(GEMINI_SCAN_MODEL) +
+    ':generateContent';
+
+  const reqBody = {
+    contents: [
+      {
+        parts: [
+          {
+            inlineData: {
+              mimeType: mimeType,
+              data: base64Data,
+            },
+          },
+          { text: prompt },
+        ],
+      },
+    ],
+    generationConfig: {
+      responseMimeType: 'application/json',
+      responseJsonSchema: {
+        type: 'object',
+        properties: {
+          jenis: { type: 'string', enum: ['Keluar', 'Masuk', 'Transfer'] },
+          tanggal: { type: 'string' },
+          nominal: { type: 'integer' },
+          biayaAdmin: { type: 'integer' },
+          dompet: { type: 'string' },
+          kategoriSaran: { type: 'string' },
+          keterangan: { type: 'string' },
+          pihak: { type: 'string' },
+          confidence: { type: 'string', enum: ['high', 'medium', 'low'] },
+        },
+        required: ['jenis', 'tanggal', 'nominal', 'biayaAdmin', 'dompet', 'kategoriSaran', 'keterangan'],
+      },
+    },
+  };
+
+  const res = UrlFetchApp.fetch(geminiUrl, {
+    method: 'post',
+    contentType: 'application/json',
+    headers: { 'x-goog-api-key': apiKey },
+    payload: JSON.stringify(reqBody),
+    muteHttpExceptions: true,
   });
+
+  const statusCode = res.getResponseCode();
+  const respText = res.getContentText();
+  if (statusCode !== 200) {
+    let errMsg = 'Gagal memindai nota via Gemini (HTTP ' + statusCode + ').';
+    try {
+      const errJson = JSON.parse(respText);
+      if (errJson && errJson.error && errJson.error.message) {
+        errMsg = 'Gemini API error: ' + errJson.error.message;
+      }
+    } catch (_e) {}
+    throw appError_('GEMINI_ERROR', errMsg);
+  }
+
+  let parsedResp;
+  try {
+    parsedResp = JSON.parse(respText);
+  } catch (_e) {
+    throw appError_('GEMINI_ERROR', 'Respons Gemini API tidak valid.');
+  }
+
+  const rawCandidateText =
+    parsedResp &&
+    parsedResp.candidates &&
+    parsedResp.candidates[0] &&
+    parsedResp.candidates[0].content &&
+    parsedResp.candidates[0].content.parts &&
+    parsedResp.candidates[0].content.parts[0] &&
+    parsedResp.candidates[0].content.parts[0].text;
+
+  if (!rawCandidateText) {
+    throw appError_('GEMINI_ERROR', 'Gemini tidak mengembalikan hasil pembacaan gambar.');
+  }
+
+  let scan;
+  try {
+    const cleaned = String(rawCandidateText)
+      .replace(/^```json\s*/i, '')
+      .replace(/^```\s*/i, '')
+      .replace(/```\s*$/i, '')
+      .trim();
+    scan = JSON.parse(cleaned);
+  } catch (_e) {
+    throw appError_('GEMINI_ERROR', 'Gagal memparsing hasil JSON pemindaian nota.');
+  }
+
+  const jenis = ['Keluar', 'Masuk', 'Transfer'].indexOf(scan.jenis) !== -1 ? scan.jenis : 'Keluar';
+  const validCats = jenis === 'Masuk' ? masukCats : jenis === 'Keluar' ? keluarCats : [];
+
+  return {
+    ok: true,
+    scan: {
+      jenis: jenis,
+      tanggal: /^\d{4}-\d{2}-\d{2}$/.test(String(scan.tanggal || '')) ? String(scan.tanggal) : todayStr,
+      nominal: Math.max(0, Math.round(toNumber_(scan.nominal))),
+      biayaAdmin: Math.max(0, Math.round(toNumber_(scan.biayaAdmin))),
+      dompet: matchExactIgnoreCase_(scan.dompet, walletNames),
+      kategoriSaran: matchExactIgnoreCase_(scan.kategoriSaran, validCats),
+      keterangan: String(scan.keterangan || '').trim().slice(0, 120),
+      pihak: String(scan.pihak || '').trim().slice(0, 60),
+      confidence: scan.confidence || 'medium',
+    },
+  };
+}
+
+function matchExactIgnoreCase_(val, candidates) {
+  const target = String(val || '').trim().toLowerCase();
+  if (!target) return '';
+  for (let i = 0; i < candidates.length; i++) {
+    if (String(candidates[i]).trim().toLowerCase() === target) {
+      return candidates[i];
+    }
+  }
+  return '';
 }
 
 function ensureCounterpartyExists_(ss, nama) {

@@ -33,16 +33,19 @@ Keuangan-Apps/
    - `Catatan Migrasi` (tidak diubah aplikasi)
 2. Di Google Sheets, klik menu **Extensions** → **Apps Script**.
 3. Hapus isi default di `Code.gs`, lalu salin-tempel seluruh isi file [`backend/Code.gs`](backend/Code.gs).
-4. *(Opsional)* **Atur `API_SECRET_KEY`** jika ingin validasi tambahan di luar Google Sign-In:
+4. *(Opsional)* **Atur `GEMINI_API_KEY` untuk fitur Scan SS/Nota:**
+   - Buat API Key gratis di [Google AI Studio](https://aistudio.google.com/apikey).
+   - Simpan di Apps Script (**Project Settings** → **Script Properties** → Property `GEMINI_API_KEY`) atau tambahkan baris `GEMINI_API_KEY` di sheet `Config`.
+5. *(Opsional)* **Atur `API_SECRET_KEY`** jika ingin validasi tambahan di luar Google Sign-In:
    - Di Apps Script, buka **Project Settings** (ikon roda gigi) → **Script Properties** → **Add script property** dengan Property `API_SECRET_KEY`.
    - Jika dikosongkan (`DEFAULT_API_SECRET = ''`), keamanan tetap dijaga lewat verifikasi token Google Sign-In terhadap `EMAIL_1` / `EMAIL_2`.
-5. Klik **Deploy** → **New deployment**:
+6. Klik **Deploy** → **New deployment**:
    - Select type: **Web app**
    - Execute as: **Me**
-   - Who has access: **Anyone** *(keamanan tetap dijaga lewat `API_SECRET_KEY` + verifikasi token Google Sign-In terhadap `EMAIL_1` / `EMAIL_2`)*
-6. Klik **Deploy**, izinkan akses spreadsheet & `UrlFetchApp` saat diminta, lalu **salin Web App URL** (`https://script.google.com/macros/s/.../exec`).
+   - Who has access: **Anyone** *(keamanan tetap dijaga lewat `API_SECRET_KEY` + verifikasi token Google Sign-In / sesi terenkripsi terhadap `EMAIL_1` / `EMAIL_2`)*
+7. Klik **Deploy**, izinkan akses spreadsheet & `UrlFetchApp` saat diminta, lalu **salin Web App URL** (`https://script.google.com/macros/s/.../exec`).
 
-> **Catatan:** Setiap kali Anda mengubah kode `Code.gs` di masa depan, pilih **Deploy** → **Manage deployments** → ikon pensil (Edit) → **New version** → **Deploy**.
+> **Catatan:** Setiap kali Anda mengubah kode `Code.gs` di masa depan, pilih **Deploy** → **Manage deployments** → ikon pensil (Edit) → **New version** → **Deploy**. Sesi login tersimpan otomatis di browser (auto-logout jika tidak aktif **7 hari**, dan wajib login ulang maksimal setiap **30 hari**).
 
 ---
 

@@ -5,6 +5,8 @@ const LEGACY_ANDROID_CLIENT_ID =
 const DEFAULT_GAS_URL =
   'https://script.google.com/macros/s/AKfycbyHj6CVCQkaDIZY7UdB3uH3rh656ohGE0ZvGcG79zUtSOygwoZlIjnxzBlnjIvUDvivwQ/exec';
 const DEFAULT_API_KEY = 'keuangan-keluarga-mirza-fira';
+const SESSION_IDLE_MS = 7 * 24 * 60 * 60 * 1000; // Auto logout jika tidak aktif 7 hari
+const SESSION_MAX_MS = 30 * 24 * 60 * 60 * 1000; // Wajib login ulang maksimal 30 hari
 
 const STORAGE_KEYS = {
   GAS_URL: 'keuangan_gas_url',
@@ -29,6 +31,9 @@ const state = {
   apiKey: localStorage.getItem(STORAGE_KEYS.API_KEY) || DEFAULT_API_KEY,
   clientId: getInitialClientId(),
   idToken: '',
+  sessionToken: '',
+  sessionMeta: null,
+  lastSyncedAtMs: 0,
   user: null,
   data: null,
   activeTab: 'dashboard',
@@ -53,6 +58,7 @@ document.addEventListener('DOMContentLoaded', () => {
   setupThemeToggles();
   setupNavigation();
   setupRupiahInputs();
+  setupReceiptScanner();
   setupTransactionForm();
   setupTransactionFilters();
   setupDebtForm();
@@ -60,6 +66,7 @@ document.addEventListener('DOMContentLoaded', () => {
   setupPaymentModal();
   setupTxDetailModal();
   setupCryptoAndSettings();
+  setupSessionLifecycleListeners();
 
   hydrateInitialState();
 });
@@ -101,19 +108,119 @@ function setupThemeToggles() {
   });
 }
 
+function getValidSavedSession() {
+  const saved = safeJsonParse(localStorage.getItem(STORAGE_KEYS.SESSION));
+  if (!saved) return { valid: false, reason: null };
+
+  const now = Date.now();
+  const issuedAt = Number(saved.issuedAt || saved.savedAt || 0);
+  const lastActivityAt = Number(saved.lastActivityAt || saved.savedAt || 0);
+
+  if (!issuedAt || !lastActivityAt) {
+    return { valid: false, reason: null };
+  }
+  if (now - issuedAt > SESSION_MAX_MS) {
+    return {
+      valid: false,
+      reason: 'Sesi bulanan (30 hari) telah berakhir. Silakan login ulang dengan Google.',
+    };
+  }
+  if (now - lastActivityAt > SESSION_IDLE_MS) {
+    return {
+      valid: false,
+      reason: 'Sesi berakhir karena tidak aktif selama 7 hari. Silakan login ulang.',
+    };
+  }
+
+  const hasAppToken = Boolean(saved.sessionToken);
+  const hasValidGoogleJwt = Boolean(saved.idToken && isJwtStillValid(saved.idToken));
+  if (!hasAppToken && !hasValidGoogleJwt) {
+    return { valid: false, reason: 'Sesi login telah berakhir. Silakan login ulang dengan Google.' };
+  }
+
+  return { valid: true, session: saved };
+}
+
+function saveSessionState(res, fallbackIdToken = '') {
+  const now = Date.now();
+  const prev = safeJsonParse(localStorage.getItem(STORAGE_KEYS.SESSION)) || {};
+  const sessionToken = (res && res.sessionToken) || state.sessionToken || prev.sessionToken || '';
+  const sessionMeta = (res && res.sessionMeta) || state.sessionMeta || prev.sessionMeta || null;
+  const user = (res && res.user) || state.user || prev.user || null;
+
+  state.sessionToken = sessionToken;
+  state.sessionMeta = sessionMeta;
+  if (user) state.user = user;
+  if (sessionToken) {
+    state.idToken = '';
+  } else if (fallbackIdToken) {
+    state.idToken = fallbackIdToken;
+  }
+
+  const issuedAt = (sessionMeta && Number(sessionMeta.issuedAt)) || Number(prev.issuedAt) || now;
+  const payload = {
+    sessionToken: sessionToken,
+    idToken: sessionToken ? '' : (fallbackIdToken || state.idToken || ''),
+    user: user,
+    issuedAt: issuedAt,
+    lastActivityAt: now,
+    sessionMeta: sessionMeta || {
+      issuedAt: issuedAt,
+      lastSeenAt: now,
+      idleExpiresAt: now + SESSION_IDLE_MS,
+      maxExpiresAt: issuedAt + SESSION_MAX_MS,
+    },
+  };
+  localStorage.setItem(STORAGE_KEYS.SESSION, JSON.stringify(payload));
+}
+
+function touchSessionActivity() {
+  const check = getValidSavedSession();
+  if (!check.valid) return false;
+  const saved = check.session;
+  const now = Date.now();
+  // Throttle tulis localStorage maks 1 menit sekali
+  if (now - Number(saved.lastActivityAt || 0) > 60000) {
+    saved.lastActivityAt = now;
+    localStorage.setItem(STORAGE_KEYS.SESSION, JSON.stringify(saved));
+  }
+  return true;
+}
+
+function setupSessionLifecycleListeners() {
+  const onResume = () => {
+    if (document.visibilityState === 'hidden') return;
+    if (!state.sessionToken && !state.idToken) return;
+    const check = getValidSavedSession();
+    if (!check.valid) {
+      logout(check.reason || 'Sesi berakhir. Silakan login ulang.');
+      return;
+    }
+    touchSessionActivity();
+    if (Date.now() - state.lastSyncedAtMs > 15 * 60 * 1000) {
+      syncAllData({ silent: true });
+    }
+  };
+  document.addEventListener('visibilitychange', onResume);
+  window.addEventListener('focus', onResume);
+}
+
 function hydrateInitialState() {
-  // Cek sesi tersimpan
-  const savedSession = safeJsonParse(localStorage.getItem(STORAGE_KEYS.SESSION));
+  const check = getValidSavedSession();
   const savedCache = safeJsonParse(localStorage.getItem(STORAGE_KEYS.DATA_CACHE));
 
-  if (savedSession && savedSession.idToken && isJwtStillValid(savedSession.idToken)) {
-    state.idToken = savedSession.idToken;
-    state.user = savedSession.user || null;
+  if (check.valid) {
+    const saved = check.session;
+    state.sessionToken = saved.sessionToken || '';
+    state.idToken = saved.sessionToken ? '' : (saved.idToken || '');
+    state.sessionMeta = saved.sessionMeta || null;
+    state.user = saved.user || null;
+    touchSessionActivity();
 
     if (savedCache) {
       state.data = savedCache;
       enterApp();
-      // Sinkronisasi di latar belakang agar tampilan instan
+      // Sinkronisasi di latar belakang agar tampilan instan sekaligus menyegarkan sessionToken
       syncAllData({ silent: true });
       return;
     }
@@ -123,8 +230,13 @@ function hydrateInitialState() {
     return;
   }
 
-  // Belum login / token habis: tampilkan layar login & langsung muat tombol Google Sign-In
+  localStorage.removeItem(STORAGE_KEYS.SESSION);
   showAuthScreen();
+  if (check.reason) {
+    const errBox = document.getElementById('auth-error-msg');
+    errBox.textContent = check.reason;
+    errBox.classList.remove('hidden');
+  }
   initGoogleSignIn(state.clientId);
 }
 
@@ -174,14 +286,9 @@ async function handleGsiCredential(response) {
   showLoader('Memverifikasi Akun...', 'Mencocokkan email dengan sheet Config');
   try {
     const res = await apiPost('getAllData', {}, idToken);
-    state.idToken = idToken;
-    state.user = res.user;
     state.data = res;
-
-    localStorage.setItem(
-      STORAGE_KEYS.SESSION,
-      JSON.stringify({ idToken, user: res.user, savedAt: Date.now() })
-    );
+    state.lastSyncedAtMs = Date.now();
+    saveSessionState(res, idToken);
     localStorage.setItem(STORAGE_KEYS.DATA_CACHE, JSON.stringify(res));
 
     enterApp();
@@ -208,8 +315,10 @@ function enterApp() {
   }
 }
 
-function logout() {
+function logout(reasonMsg) {
   state.idToken = '';
+  state.sessionToken = '';
+  state.sessionMeta = null;
   state.user = null;
   localStorage.removeItem(STORAGE_KEYS.SESSION);
   if (window.google && window.google.accounts && window.google.accounts.id) {
@@ -217,22 +326,42 @@ function logout() {
   }
   showAuthScreen();
   initGoogleSignIn(state.clientId || DEFAULT_GOOGLE_CLIENT_ID);
-  showToast('Anda telah keluar dari akun.', 'info');
+
+  const errBox = document.getElementById('auth-error-msg');
+  if (typeof reasonMsg === 'string' && reasonMsg) {
+    errBox.textContent = reasonMsg;
+    errBox.classList.remove('hidden');
+    showToast(reasonMsg, 'info');
+  } else {
+    errBox.classList.add('hidden');
+    showToast('Anda telah keluar dari akun.', 'info');
+  }
 }
 
 /* ==========================================================================
  * NETWORK & API CLIENT
  * ========================================================================== */
 
-async function apiPost(action, payload = {}, overrideToken = null, options = {}) {
+async function apiPost(action, payload = {}, overrideIdToken = null, options = {}) {
   const gasUrl = state.gasUrl || DEFAULT_GAS_URL;
   if (!gasUrl) {
     throw new Error('URL Apps Script belum diatur.');
   }
 
-  const token = overrideToken !== null ? overrideToken : state.idToken;
-  if (!options.skipAuthCheck && !token) {
-    throw new Error('Sesi login belum tersedia.');
+  const idToken = overrideIdToken !== null ? overrideIdToken : state.idToken;
+  const sessionToken = overrideIdToken ? '' : state.sessionToken;
+
+  if (!options.skipAuthCheck) {
+    if (!idToken && !sessionToken) {
+      throw new Error('Sesi login belum tersedia.');
+    }
+    if (!overrideIdToken) {
+      const check = getValidSavedSession();
+      if (!check.valid) {
+        logout(check.reason || 'Sesi login telah berakhir.');
+        throw new Error(check.reason || 'Sesi login telah berakhir.');
+      }
+    }
   }
 
   let res;
@@ -245,7 +374,8 @@ async function apiPost(action, payload = {}, overrideToken = null, options = {})
       body: JSON.stringify({
         action,
         apiKey: state.apiKey || DEFAULT_API_KEY,
-        idToken: token,
+        idToken: idToken || '',
+        sessionToken: sessionToken || '',
         payload,
       }),
     });
@@ -265,14 +395,22 @@ async function apiPost(action, payload = {}, overrideToken = null, options = {})
   }
 
   if (!json.ok) {
-    const authCodes = ['TOKEN_EXPIRED', 'INVALID_TOKEN', 'UNAUTHORIZED', 'INVALID_TOKEN_AUD'];
+    const authCodes = [
+      'TOKEN_EXPIRED',
+      'INVALID_TOKEN',
+      'UNAUTHORIZED',
+      'INVALID_TOKEN_AUD',
+      'SESSION_EXPIRED_IDLE',
+      'SESSION_EXPIRED_MONTHLY',
+    ];
     if (authCodes.includes(json.code) && !options.skipAuthCheck) {
-      state.idToken = '';
-      localStorage.removeItem(STORAGE_KEYS.SESSION);
-      showAuthScreen();
-      initGoogleSignIn(state.clientId || DEFAULT_GOOGLE_CLIENT_ID);
+      logout(json.error || 'Sesi berakhir. Silakan login ulang.');
     }
     throw new Error(json.error || 'Terjadi kesalahan pada server.');
+  }
+
+  if (json.sessionToken && !options.skipAuthCheck) {
+    saveSessionState(json, idToken);
   }
 
   return json;
@@ -289,6 +427,7 @@ async function syncAllData({ silent = false } = {}) {
   try {
     const res = await apiPost('getAllData', {});
     state.data = res;
+    state.lastSyncedAtMs = Date.now();
     if (res.user) state.user = res.user;
     if (res.config && res.config.clientId) {
       state.clientId = res.config.clientId;
@@ -383,6 +522,20 @@ function renderUserAndSyncInfo() {
 
   const syncedTime = state.data.syncedAt ? formatSyncTime(state.data.syncedAt) : 'Baru saja';
   document.getElementById('sync-status-text').textContent = `Terakhir sinkron: ${syncedTime}`;
+
+  const sessionInfoEl = document.getElementById('settings-session-info');
+  if (sessionInfoEl) {
+    const saved = safeJsonParse(localStorage.getItem(STORAGE_KEYS.SESSION));
+    if (saved && saved.sessionToken && saved.issuedAt) {
+      const daysLeft = Math.max(
+        0,
+        Math.ceil((Number(saved.issuedAt) + SESSION_MAX_MS - Date.now()) / (24 * 60 * 60 * 1000))
+      );
+      sessionInfoEl.textContent = `Sesi tersimpan • Auto-logout 7 hari tidak aktif / maks ${daysLeft} hari lagi`;
+    } else {
+      sessionInfoEl.textContent = 'Sesi aktif (update Code.gs untuk simpan login 7-30 hari)';
+    }
+  }
 }
 
 function populateFormSelects() {
@@ -729,8 +882,196 @@ function renderDashboardCharts() {
 }
 
 /* ==========================================================================
- * TAB 2: TRANSAKSI
+ * TAB 2: TRANSAKSI & SCAN NOTA (OPSIONAL)
  * ========================================================================== */
+
+function setupReceiptScanner() {
+  const fileInput = document.getElementById('receipt-file-input');
+  const uploadBtn = document.getElementById('receipt-upload-btn');
+  const clearBtn = document.getElementById('receipt-clear-btn');
+  const scanBox = document.getElementById('receipt-scan-box');
+
+  if (!fileInput || !uploadBtn) return;
+
+  uploadBtn.addEventListener('click', () => fileInput.click());
+  fileInput.addEventListener('change', (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (file) handleReceiptImageFile(file);
+    fileInput.value = '';
+  });
+
+  clearBtn.addEventListener('click', clearReceiptPreview);
+
+  // Drag & drop gambar ke kotak scan
+  scanBox.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    scanBox.classList.add('ring-2', 'ring-emerald-500');
+  });
+  scanBox.addEventListener('dragleave', () => {
+    scanBox.classList.remove('ring-2', 'ring-emerald-500');
+  });
+  scanBox.addEventListener('drop', (e) => {
+    e.preventDefault();
+    scanBox.classList.remove('ring-2', 'ring-emerald-500');
+    const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (file && file.type.startsWith('image/')) {
+      handleReceiptImageFile(file);
+    }
+  });
+
+  // Paste screenshot (Ctrl+V) saat tab Transaksi terbuka
+  document.addEventListener('paste', (e) => {
+    if (state.activeTab !== 'transaksi') return;
+    const items = (e.clipboardData && e.clipboardData.items) || [];
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].type && items[i].type.startsWith('image/')) {
+        const file = items[i].getAsFile();
+        if (file) {
+          e.preventDefault();
+          handleReceiptImageFile(file);
+          break;
+        }
+      }
+    }
+  });
+}
+
+function clearReceiptPreview() {
+  const wrap = document.getElementById('receipt-preview-wrap');
+  const img = document.getElementById('receipt-preview-img');
+  if (wrap) wrap.classList.add('hidden');
+  if (img) img.src = '';
+}
+
+async function handleReceiptImageFile(file) {
+  const wrap = document.getElementById('receipt-preview-wrap');
+  const img = document.getElementById('receipt-preview-img');
+  const statusEl = document.getElementById('receipt-scan-status');
+  const hintEl = document.getElementById('receipt-scan-hint');
+
+  wrap.classList.remove('hidden');
+  statusEl.className = 'text-xs font-semibold text-amber-600 dark:text-amber-400 truncate';
+  statusEl.textContent = 'Mengompres & memindai nota...';
+  hintEl.textContent = 'Mohon tunggu sebentar';
+
+  try {
+    const { dataUrl, base64 } = await compressImageToJpeg(file, 1280, 0.82);
+    img.src = dataUrl;
+
+    showLoader('Memindai Nota...', 'Mendeteksi dompet, nominal, dan detail transaksi');
+    const res = await apiPost('scanReceipt', {
+      imageBase64: base64,
+      mimeType: 'image/jpeg',
+    });
+
+    const scan = res.scan || {};
+    applyScannedReceiptToForm(scan);
+
+    statusEl.className = 'text-xs font-semibold text-emerald-700 dark:text-emerald-300 truncate';
+    statusEl.textContent = `✓ Terbaca: ${scan.dompet || 'Dompet belum terdeteksi'} • ${formatRupiah(scan.nominal || 0)}`;
+    hintEl.textContent = scan.kategoriSaran
+      ? `Saran kategori: ${scan.kategoriSaran} — cek & simpan.`
+      : 'Silakan pilih Kategori lalu klik Simpan Transaksi.';
+    showToast('Nota berhasil dipindai! Silakan cek kategori & simpan.', 'success');
+  } catch (err) {
+    statusEl.className = 'text-xs font-semibold text-rose-600 dark:text-rose-400 truncate';
+    statusEl.textContent = 'Gagal memindai nota';
+    hintEl.textContent = err.message || 'Silakan isi manual di bawah.';
+    showToast(err.message || 'Gagal memindai nota.', 'error');
+  } finally {
+    hideLoader();
+  }
+}
+
+function applyScannedReceiptToForm(scan) {
+  const jenis = ['Keluar', 'Masuk', 'Transfer'].includes(scan.jenis) ? scan.jenis : 'Keluar';
+  const typeBtn = document.querySelector(`.tx-type-btn[data-tx-type="${jenis}"]`);
+  if (typeBtn) typeBtn.click();
+
+  if (scan.tanggal) {
+    document.getElementById('tx-tanggal').value = scan.tanggal;
+  }
+
+  // Pastikan opsi dompet sesuai pemilik aktif
+  syncWalletOptions('tx-oleh', 'tx-dompet');
+  if (scan.dompet) {
+    const dompetSelect = document.getElementById('tx-dompet');
+    const matchedOpt = Array.from(dompetSelect.options).find(
+      (opt) => opt.value.toLowerCase() === scan.dompet.toLowerCase()
+    );
+    if (matchedOpt) {
+      dompetSelect.value = matchedOpt.value;
+    }
+  }
+
+  if (jenis !== 'Transfer') {
+    const catSelect = document.getElementById('tx-kategori');
+    if (scan.kategoriSaran) {
+      const matchedCat = Array.from(catSelect.options).find(
+        (opt) => opt.value.toLowerCase() === scan.kategoriSaran.toLowerCase()
+      );
+      if (matchedCat) {
+        catSelect.value = matchedCat.value;
+      }
+    }
+    // Sorot dropdown kategori agar mudah diperiksa / dipilih user
+    catSelect.classList.add('ring-2', 'ring-emerald-500');
+    setTimeout(() => catSelect.classList.remove('ring-2', 'ring-emerald-500'), 2500);
+  } else if (scan.biayaAdmin > 0) {
+    document.getElementById('tx-biaya-admin').value = formatThousands(scan.biayaAdmin);
+  }
+
+  if (scan.nominal > 0) {
+    document.getElementById('tx-nominal').value = formatThousands(scan.nominal);
+  }
+  if (scan.keterangan) {
+    document.getElementById('tx-keterangan').value = scan.keterangan;
+  }
+  if (scan.pihak) {
+    document.getElementById('tx-pihak').value = scan.pihak;
+  }
+}
+
+function compressImageToJpeg(file, maxDimension = 1280, quality = 0.82) {
+  return new Promise((resolve, reject) => {
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        let { width, height } = img;
+        if (width > maxDimension || height > maxDimension) {
+          if (width >= height) {
+            height = Math.round((height * maxDimension) / width);
+            width = maxDimension;
+          } else {
+            width = Math.round((width * maxDimension) / height);
+            height = maxDimension;
+          }
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, width, height);
+        ctx.drawImage(img, 0, 0, width, height);
+
+        const dataUrl = canvas.toDataURL('image/jpeg', quality);
+        const base64 = dataUrl.split(',')[1] || '';
+        URL.revokeObjectURL(objectUrl);
+        resolve({ dataUrl, base64 });
+      } catch (err) {
+        URL.revokeObjectURL(objectUrl);
+        reject(err);
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      reject(new Error('File gambar tidak dapat dibaca.'));
+    };
+    img.src = objectUrl;
+  });
+}
 
 function setupTransactionForm() {
   document.getElementById('tx-tanggal').value = getTodayStr();
@@ -823,6 +1164,7 @@ function setupTransactionForm() {
       document.getElementById('tx-biaya-admin').value = '0';
       document.getElementById('tx-keterangan').value = '';
       document.getElementById('tx-pihak').value = '';
+      clearReceiptPreview();
 
       renderAll();
       showToast(res.message || 'Transaksi berhasil disimpan.', 'success');
