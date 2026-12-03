@@ -41,6 +41,8 @@ const state = {
   data: null,
   pendingQueue: [],
   isFlushing: false,
+  flushQueuedAgain: false,
+  flushNotifyPending: false,
   activeTab: 'dashboard',
   walletOwnerFilter: 'Semua',
   txLimit: 40,
@@ -488,20 +490,20 @@ function setupPendingQueueScheduler() {
   const pendingBtn = document.getElementById('pending-sync-btn');
   if (pendingBtn) {
     pendingBtn.addEventListener('click', () => {
-      flushPendingQueue({ silent: false, force: true });
+      flushPendingQueue({ silent: false, force: true, notifyResult: true });
     });
   }
 
-  // Cek tiap 30 detik apakah antrean tertua sudah mencapai 5 menit
+  // Retry otomatis di latar belakang jika sebelumnya gagal/offline
   setInterval(() => {
-    if (isQueueDueForFlush() && navigator.onLine !== false) {
+    if (state.pendingQueue.length > 0 && navigator.onLine !== false) {
       flushPendingQueue({ silent: true });
     }
   }, 30 * 1000);
 
   window.addEventListener('online', () => {
-    if (isQueueDueForFlush()) {
-      flushPendingQueue({ silent: true });
+    if (state.pendingQueue.length > 0) {
+      flushPendingQueue({ silent: true, notifyResult: true });
     }
   });
 }
@@ -532,6 +534,7 @@ function enqueueOperation(type, data) {
       savePendingQueue();
       state.data = applyPendingQueueToData(state.serverData, state.pendingQueue);
       renderAll();
+      showToast('✓ Input sukses', 'success', 1500);
       return;
     }
   }
@@ -548,13 +551,24 @@ function enqueueOperation(type, data) {
     state.data = applyPendingQueueToData(state.serverData, state.pendingQueue);
   }
   renderAll();
+
+  // Langsung kirim di latar belakang tanpa menunggu
+  flushPendingQueue({ silent: true, force: true, notifyResult: true });
 }
 
-async function flushPendingQueue({ silent = true, force = false } = {}) {
-  if (state.isFlushing || state.pendingQueue.length === 0) return;
+async function flushPendingQueue({ silent = true, force = true, notifyResult = false } = {}) {
+  if (state.pendingQueue.length === 0) return;
+  if (state.isFlushing) {
+    state.flushQueuedAgain = true;
+    if (notifyResult) state.flushNotifyPending = true;
+    return;
+  }
   if (!force && !isQueueDueForFlush()) return;
 
   state.isFlushing = true;
+  state.flushQueuedAgain = false;
+  const shouldNotify = notifyResult || state.flushNotifyPending;
+  state.flushNotifyPending = false;
   updatePendingSyncBadge();
   const batch = state.pendingQueue.slice();
 
@@ -571,16 +585,21 @@ async function flushPendingQueue({ silent = true, force = false } = {}) {
     localStorage.setItem(STORAGE_KEYS.DATA_CACHE, JSON.stringify(res));
 
     renderAll();
-    if (!silent) {
-      showToast(res.message || `${batch.length} perubahan tersinkron ke Sheets.`, 'success');
+    if (shouldNotify || !silent) {
+      showToast('✓ Input sukses', 'success', 1500);
     }
   } catch (err) {
-    if (!silent) {
-      showToast(`Gagal mengirim antrean: ${err.message}`, 'error');
+    if (shouldNotify) {
+      showToast('✕ Input gagal', 'error', 1500);
+    } else if (!silent) {
+      showToast(`Input gagal: ${err.message}`, 'error', 2800);
     }
   } finally {
     state.isFlushing = false;
     updatePendingSyncBadge();
+    if (state.flushQueuedAgain && state.pendingQueue.length > 0) {
+      flushPendingQueue({ silent, force: true, notifyResult: state.flushNotifyPending });
+    }
   }
 }
 
@@ -1474,8 +1493,6 @@ function setupTransactionForm() {
     document.getElementById('tx-keterangan').value = '';
     document.getElementById('tx-pihak').value = '';
     clearReceiptPreview();
-
-    showToast(`Tersimpan! Akan disinkron ke Sheets tiap 5 menit (${state.pendingQueue.length} antrean).`, 'success');
   });
 }
 
@@ -1682,7 +1699,6 @@ function setupTxDetailModal() {
 
     enqueueOperation('deleteTransaction', { id: tx.id });
     modal.classList.add('hidden');
-    showToast('Transaksi dihapus (menunggu sinkronisasi ke Sheets).', 'success');
   });
 }
 
@@ -1784,8 +1800,6 @@ function setupDebtForm() {
     document.getElementById('debt-nama').value = '';
     document.getElementById('debt-nominal').value = '';
     document.getElementById('debt-keterangan').value = '';
-
-    showToast(`${jenis} tersimpan! Sinkron otomatis tiap 5 menit (${state.pendingQueue.length} antrean).`, 'success');
   });
 }
 
@@ -1967,7 +1981,6 @@ function setupPaymentModal() {
 
     enqueueOperation('addDebtPayment', payload);
     modal.classList.add('hidden');
-    showToast(`Pembayaran tersimpan! Sinkron otomatis tiap 5 menit (${state.pendingQueue.length} antrean).`, 'success');
   });
 }
 
@@ -2125,7 +2138,7 @@ function hideLoader() {
   document.getElementById('global-loader').classList.add('hidden');
 }
 
-function showToast(message, type = 'info') {
+function showToast(message, type = 'info', durationMs = null) {
   const container = document.getElementById('toast-container');
   const colors = {
     success: 'bg-emerald-600 text-white',
@@ -2134,15 +2147,17 @@ function showToast(message, type = 'info') {
   };
 
   const el = document.createElement('div');
-  el.className = `toast-enter pointer-events-auto px-4 py-3 rounded-2xl shadow-lg text-xs font-semibold flex items-center justify-between gap-3 ${colors[type] || colors.info}`;
-  el.innerHTML = `<span>${escapeHtml(message)}</span>`;
+  el.className = `toast-enter pointer-events-auto px-4 py-2 rounded-full shadow-lg text-xs font-bold text-center max-w-sm ${colors[type] || colors.info}`;
+  el.textContent = String(message || '');
   container.appendChild(el);
 
+  const stayMs = durationMs !== null ? durationMs : (String(message || '').length > 30 ? 2800 : 1500);
   setTimeout(() => {
     el.style.opacity = '0';
-    el.style.transition = 'opacity 0.2s ease';
-    setTimeout(() => el.remove(), 220);
-  }, 3600);
+    el.style.transform = 'translateY(-6px)';
+    el.style.transition = 'opacity 0.25s ease, transform 0.25s ease';
+    setTimeout(() => el.remove(), 260);
+  }, stayMs);
 }
 
 function getTodayStr() {
