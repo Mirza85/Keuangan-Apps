@@ -157,6 +157,11 @@ function doPost(e) {
       case 'scanReceipt':
         return jsonResponse_(attachSession_(handleScanReceipt_(ss, configMap, user, payload), auth));
 
+      case 'batchSync':
+        return withScriptLock_(function () {
+          return jsonResponse_(attachSession_(handleBatchSync_(ss, configMap, user, payload), auth));
+        });
+
       default:
         throw appError_('BAD_REQUEST', 'Action POST tidak dikenal: ' + action);
     }
@@ -819,10 +824,38 @@ function computeSummary_(wallets, debts, cryptos, configMap) {
 }
 
 /* ==========================================================================
- * WRITE HANDLERS
+ * WRITE HANDLERS & BATCH SYNC
  * ========================================================================== */
 
-function handleAddTransaction_(ss, configMap, user, payload) {
+function resolveClientId_(providedId, expectedPrefix, now, tz) {
+  const clean = String(providedId || '').trim();
+  if (clean && clean.indexOf(expectedPrefix) === 0 && clean.length >= 10 && clean.length <= 32) {
+    return clean;
+  }
+  return generateId_(expectedPrefix, now, tz);
+}
+
+function resolveClientDicatat_(providedDicatat, now, tz) {
+  const clean = String(providedDicatat || '').trim();
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(clean)) {
+    return clean;
+  }
+  return formatDateTimeStr_(now, tz);
+}
+
+function getColumnAIdSet_(sheet) {
+  const lastRow = sheet.getLastRow();
+  const map = {};
+  if (lastRow < 2) return map;
+  const ids = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
+  for (let i = 0; i < ids.length; i++) {
+    const id = String(ids[i][0] || '').trim();
+    if (id) map[id] = i + 2;
+  }
+  return map;
+}
+
+function buildTransactionRow_(ss, user, payload) {
   const tz = getTz_(ss);
   const jenis = String(payload.jenis || '').trim();
   if (['Masuk', 'Keluar', 'Transfer'].indexOf(jenis) === -1) {
@@ -862,43 +895,54 @@ function handleAddTransaction_(ss, configMap, user, payload) {
   }
 
   const now = new Date();
-  const id = generateId_('T', now, tz);
-  const dicatat = formatDateTimeStr_(now, tz);
+  const id = resolveClientId_(payload.id, 'T', now, tz);
+  const dicatat = resolveClientDicatat_(payload.dicatat, now, tz);
   const akun = user.email;
   const cek = '';
 
+  return {
+    id: id,
+    jenis: jenis,
+    row: [
+      id,
+      tanggal,
+      jenis,
+      oleh,
+      kategori,
+      dompet,
+      tujuanPemilik,
+      tujuanDompet,
+      nominal,
+      biayaAdmin,
+      keterangan,
+      dicatat,
+      akun,
+      cek,
+      pihak,
+    ],
+  };
+}
+
+function handleAddTransaction_(ss, configMap, user, payload) {
+  const built = buildTransactionRow_(ss, user, payload);
   const sheet = getRequiredSheet_(ss, SHEETS.TRANSAKSI);
-  // Urutan kolom persis:
-  // ID | Tanggal | Jenis | Oleh | Kategori | Dompet | Tujuan Pemilik | Tujuan Dompet | Nominal | Biaya Admin | Keterangan | Dicatat | Akun | Cek | Pihak
-  sheet.appendRow([
-    id,
-    tanggal,
-    jenis,
-    oleh,
-    kategori,
-    dompet,
-    tujuanPemilik,
-    tujuanDompet,
-    nominal,
-    biayaAdmin,
-    keterangan,
-    dicatat,
-    akun,
-    cek,
-    pihak,
-  ]);
-  SpreadsheetApp.flush();
+  const existing = getColumnAIdSet_(sheet);
+
+  if (!existing[built.id]) {
+    sheet.appendRow(built.row);
+    SpreadsheetApp.flush();
+  }
 
   const data = buildAllData_(ss, configMap, user);
   return {
     ok: true,
-    message: 'Transaksi ' + jenis + ' berhasil dicatat.',
-    createdId: id,
+    message: 'Transaksi ' + built.jenis + ' berhasil dicatat.',
+    createdId: built.id,
     ...data,
   };
 }
 
-function handleDeleteTransaction_(ss, configMap, user, payload) {
+function applyDeleteTransaction_(ss, payload, throwIfMissing) {
   const targetId = String(payload.id || '').trim();
   if (!targetId) throw appError_('VALIDATION', 'ID transaksi tidak valid.');
 
@@ -912,21 +956,29 @@ function handleDeleteTransaction_(ss, configMap, user, payload) {
     }
   }
   if (rowToDelete === -1) {
-    throw appError_('NOT_FOUND', 'Transaksi dengan ID ' + targetId + ' tidak ditemukan.');
+    if (throwIfMissing) {
+      throw appError_('NOT_FOUND', 'Transaksi dengan ID ' + targetId + ' tidak ditemukan.');
+    }
+    return false;
   }
 
   sheet.deleteRow(rowToDelete);
+  return true;
+}
+
+function handleDeleteTransaction_(ss, configMap, user, payload) {
+  applyDeleteTransaction_(ss, payload, true);
   SpreadsheetApp.flush();
 
   const data = buildAllData_(ss, configMap, user);
   return {
     ok: true,
-    message: 'Transaksi ' + targetId + ' berhasil dihapus.',
+    message: 'Transaksi ' + String(payload.id || '').trim() + ' berhasil dihapus.',
     ...data,
   };
 }
 
-function handleAddDebt_(ss, configMap, user, payload) {
+function applyAddDebt_(ss, user, payload, existingDebtIds) {
   const tz = getTz_(ss);
   const jenis = String(payload.jenis || '').trim();
   if (jenis !== 'Piutang' && jenis !== 'Hutang') {
@@ -938,7 +990,7 @@ function handleAddDebt_(ss, configMap, user, payload) {
   const nominal = toNumber_(payload.nominal);
   const oleh = String(payload.oleh || user.oleh || '').trim();
   const ubahSaldo = String(payload.ubahSaldo || 'Ya').trim() === 'Tidak' ? 'Tidak' : 'Ya';
-  const dompet = ubahSaldo === 'Ya' ? String(payload.dompet || '').trim() : String(payload.dompet || '').trim();
+  const dompet = String(payload.dompet || '').trim();
   const keterangan = String(payload.keterangan || '').trim();
 
   if (!nama) throw appError_('VALIDATION', 'Nama pihak wajib diisi.');
@@ -948,50 +1000,58 @@ function handleAddDebt_(ss, configMap, user, payload) {
   }
 
   const now = new Date();
-  const id = generateId_('U', now, tz);
-  const dicatat = formatDateTimeStr_(now, tz);
+  const id = resolveClientId_(payload.id, 'U', now, tz);
+  const dicatat = resolveClientDicatat_(payload.dicatat, now, tz);
   const akun = user.email;
   const terbayar = 0;
   const sisa = nominal;
   const status = 'Belum lunas';
 
   const sheet = getRequiredSheet_(ss, SHEETS.PIUTANG);
-  // Urutan kolom persis:
-  // ID | Tanggal | Jenis | Nama | Nominal | Oleh | Dompet | Induk | Keterangan | Ubah Saldo | Dicatat | Akun | Terbayar | Sisa | Status
-  sheet.appendRow([
-    id,
-    tanggal,
-    jenis,
-    nama,
-    nominal,
-    oleh,
-    dompet,
-    '',
-    keterangan,
-    ubahSaldo,
-    dicatat,
-    akun,
-    terbayar,
-    sisa,
-    status,
-  ]);
+  const existing = existingDebtIds || getColumnAIdSet_(sheet);
+
+  if (!existing[id]) {
+    sheet.appendRow([
+      id,
+      tanggal,
+      jenis,
+      nama,
+      nominal,
+      oleh,
+      dompet,
+      '',
+      keterangan,
+      ubahSaldo,
+      dicatat,
+      akun,
+      terbayar,
+      sisa,
+      status,
+    ]);
+    existing[id] = sheet.getLastRow();
+  }
 
   if (payload.savePihak === true) {
     ensureCounterpartyExists_(ss, nama);
   }
 
+  return { id: id, jenis: jenis, nama: nama };
+}
+
+function handleAddDebt_(ss, configMap, user, payload) {
+  const res = applyAddDebt_(ss, user, payload, null);
   SpreadsheetApp.flush();
 
   const data = buildAllData_(ss, configMap, user);
   return {
     ok: true,
-    message: jenis + ' baru untuk ' + nama + ' berhasil dicatat.',
-    createdId: id,
+    message: res.jenis + ' baru untuk ' + res.nama + ' berhasil dicatat.',
+    createdId: res.id,
     ...data,
   };
 }
 
-function handleAddDebtPayment_(ss, configMap, user, payload) {
+function applyAddDebtPayment_(ss, user, payload, existingDebtIds) {
   const tz = getTz_(ss);
   const induk = String(payload.induk || '').trim();
   const tanggal = normalizeInputDate_(payload.tanggal, tz);
@@ -1008,6 +1068,7 @@ function handleAddDebtPayment_(ss, configMap, user, payload) {
   }
 
   const sheet = getRequiredSheet_(ss, SHEETS.PIUTANG);
+  const existing = existingDebtIds || getColumnAIdSet_(sheet);
   const values = sheet.getDataRange().getValues();
   let parentRow = null;
   let parentRowIndex = -1;
@@ -1028,28 +1089,30 @@ function handleAddDebtPayment_(ss, configMap, user, payload) {
 
   const nama = String(parentRow[3] || '').trim();
   const now = new Date();
-  const id = generateId_('B', now, tz);
-  const dicatat = formatDateTimeStr_(now, tz);
+  const id = resolveClientId_(payload.id, 'B', now, tz);
+  const dicatat = resolveClientDicatat_(payload.dicatat, now, tz);
   const akun = user.email;
 
-  // Append pembayaran
-  sheet.appendRow([
-    id,
-    tanggal,
-    'Pembayaran',
-    nama,
-    nominal,
-    oleh,
-    dompet,
-    induk,
-    keterangan,
-    ubahSaldo,
-    dicatat,
-    akun,
-    '',
-    '',
-    '',
-  ]);
+  if (!existing[id]) {
+    sheet.appendRow([
+      id,
+      tanggal,
+      'Pembayaran',
+      nama,
+      nominal,
+      oleh,
+      dompet,
+      induk,
+      keterangan,
+      ubahSaldo,
+      dicatat,
+      akun,
+      '',
+      '',
+      '',
+    ]);
+    existing[id] = sheet.getLastRow();
+  }
 
   // Hitung ulang Terbayar, Sisa, dan Status pada baris induk
   const updatedValues = sheet.getDataRange().getValues();
@@ -1066,16 +1129,92 @@ function handleAddDebtPayment_(ss, configMap, user, payload) {
   const sisa = parentNominal - totalTerbayar;
   const status = sisa <= 0 ? 'Lunas' : 'Belum lunas';
 
-  // Kolom 13 = Terbayar, 14 = Sisa, 15 = Status
   sheet.getRange(parentRowIndex, 13, 1, 3).setValues([[totalTerbayar, sisa, status]]);
+
+  return { id: id, nama: nama, status: status };
+}
+
+function handleAddDebtPayment_(ss, configMap, user, payload) {
+  const res = applyAddDebtPayment_(ss, user, payload, null);
   SpreadsheetApp.flush();
 
   const data = buildAllData_(ss, configMap, user);
   return {
     ok: true,
-    message: 'Pembayaran untuk ' + nama + ' berhasil dicatat (' + status + ').',
-    createdId: id,
+    message: 'Pembayaran untuk ' + res.nama + ' berhasil dicatat (' + res.status + ').',
+    createdId: res.id,
     ...data,
+  };
+}
+
+/**
+ * Memproses antrean update batch dari frontend sekaligus (hemat waktu & idempoten).
+ */
+function handleBatchSync_(ss, configMap, user, payload) {
+  const ops = Array.isArray(payload.operations) ? payload.operations : [];
+  if (ops.length === 0) {
+    return {
+      ok: true,
+      message: 'Tidak ada antrean yang perlu disinkronkan.',
+      appliedCount: 0,
+      ...buildAllData_(ss, configMap, user),
+    };
+  }
+
+  const txSheet = getRequiredSheet_(ss, SHEETS.TRANSAKSI);
+  const debtSheet = getRequiredSheet_(ss, SHEETS.PIUTANG);
+  const existingTxIds = getColumnAIdSet_(txSheet);
+  const existingDebtIds = getColumnAIdSet_(debtSheet);
+
+  let pendingTxRows = [];
+  let appliedCount = 0;
+
+  function flushTxRows() {
+    if (pendingTxRows.length === 0) return;
+    const startRow = txSheet.getLastRow() + 1;
+    txSheet.getRange(startRow, 1, pendingTxRows.length, 15).setValues(pendingTxRows);
+    pendingTxRows = [];
+  }
+
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i] || {};
+    const type = String(op.type || '').trim();
+    const data = op.data || {};
+
+    if (type === 'addTransaction') {
+      const built = buildTransactionRow_(ss, user, data);
+      if (!existingTxIds[built.id]) {
+        pendingTxRows.push(built.row);
+        existingTxIds[built.id] = true;
+        appliedCount++;
+      }
+    } else if (type === 'deleteTransaction') {
+      flushTxRows();
+      const targetId = String(data.id || '').trim();
+      if (applyDeleteTransaction_(ss, data, false)) {
+        delete existingTxIds[targetId];
+        appliedCount++;
+      }
+    } else if (type === 'addDebt') {
+      flushTxRows();
+      const res = applyAddDebt_(ss, user, data, existingDebtIds);
+      appliedCount++;
+    } else if (type === 'addDebtPayment') {
+      flushTxRows();
+      applyAddDebtPayment_(ss, user, data, existingDebtIds);
+      appliedCount++;
+    }
+  }
+
+  flushTxRows();
+  SpreadsheetApp.flush();
+
+  const allData = buildAllData_(ss, configMap, user);
+  return {
+    ok: true,
+    message: appliedCount + ' perubahan berhasil disinkronkan ke Google Sheets.',
+    appliedCount: appliedCount,
+    ...allData,
   };
 }
 

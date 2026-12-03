@@ -7,6 +7,7 @@ const DEFAULT_GAS_URL =
 const DEFAULT_API_KEY = 'keuangan-keluarga-mirza-fira';
 const SESSION_IDLE_MS = 7 * 24 * 60 * 60 * 1000; // Auto logout jika tidak aktif 7 hari
 const SESSION_MAX_MS = 30 * 24 * 60 * 60 * 1000; // Wajib login ulang maksimal 30 hari
+const BATCH_FLUSH_INTERVAL_MS = 5 * 60 * 1000; // Sinkronisasi antrean ke Sheets tiap 5 menit
 
 const STORAGE_KEYS = {
   GAS_URL: 'keuangan_gas_url',
@@ -14,6 +15,7 @@ const STORAGE_KEYS = {
   CLIENT_ID: 'keuangan_client_id',
   SESSION: 'keuangan_session',
   DATA_CACHE: 'keuangan_data_cache',
+  PENDING_QUEUE: 'keuangan_pending_queue',
   THEME: 'keuangan_theme',
 };
 
@@ -35,7 +37,10 @@ const state = {
   sessionMeta: null,
   lastSyncedAtMs: 0,
   user: null,
+  serverData: null,
   data: null,
+  pendingQueue: [],
+  isFlushing: false,
   activeTab: 'dashboard',
   walletOwnerFilter: 'Semua',
   txLimit: 40,
@@ -67,6 +72,7 @@ document.addEventListener('DOMContentLoaded', () => {
   setupTxDetailModal();
   setupCryptoAndSettings();
   setupSessionLifecycleListeners();
+  setupPendingQueueScheduler();
 
   hydrateInitialState();
 });
@@ -208,6 +214,7 @@ function setupSessionLifecycleListeners() {
 function hydrateInitialState() {
   const check = getValidSavedSession();
   const savedCache = safeJsonParse(localStorage.getItem(STORAGE_KEYS.DATA_CACHE));
+  state.pendingQueue = loadPendingQueue();
 
   if (check.valid) {
     const saved = check.session;
@@ -218,10 +225,15 @@ function hydrateInitialState() {
     touchSessionActivity();
 
     if (savedCache) {
-      state.data = savedCache;
+      state.serverData = savedCache;
+      state.data = applyPendingQueueToData(savedCache, state.pendingQueue);
       enterApp();
-      // Sinkronisasi di latar belakang agar tampilan instan sekaligus menyegarkan sessionToken
-      syncAllData({ silent: true });
+      // Sinkronisasi di latar belakang (flush antrean dulu jika sudah >= 5 menit)
+      if (isQueueDueForFlush()) {
+        flushPendingQueue({ silent: true });
+      } else {
+        syncAllData({ silent: true });
+      }
       return;
     }
 
@@ -286,7 +298,9 @@ async function handleGsiCredential(response) {
   showLoader('Memverifikasi Akun...', 'Mencocokkan email dengan sheet Config');
   try {
     const res = await apiPost('getAllData', {}, idToken);
-    state.data = res;
+    state.serverData = res;
+    state.pendingQueue = loadPendingQueue();
+    state.data = applyPendingQueueToData(res, state.pendingQueue);
     state.lastSyncedAtMs = Date.now();
     saveSessionState(res, idToken);
     localStorage.setItem(STORAGE_KEYS.DATA_CACHE, JSON.stringify(res));
@@ -418,6 +432,11 @@ async function apiPost(action, payload = {}, overrideIdToken = null, options = {
 
 async function syncAllData({ silent = false } = {}) {
   const statusEl = document.getElementById('sync-status-text');
+  if (state.pendingQueue.length > 0) {
+    await flushPendingQueue({ silent, force: true });
+    return;
+  }
+
   if (!silent) {
     showLoader('Menyinkronkan Data...', 'Mengambil data terbaru dari Google Sheets');
   } else {
@@ -426,7 +445,8 @@ async function syncAllData({ silent = false } = {}) {
 
   try {
     const res = await apiPost('getAllData', {});
-    state.data = res;
+    state.serverData = res;
+    state.data = applyPendingQueueToData(res, state.pendingQueue);
     state.lastSyncedAtMs = Date.now();
     if (res.user) state.user = res.user;
     if (res.config && res.config.clientId) {
@@ -442,6 +462,287 @@ async function syncAllData({ silent = false } = {}) {
   } finally {
     if (!silent) hideLoader();
   }
+}
+
+/* ==========================================================================
+ * 5-MINUTE BACKGROUND QUEUE & OPTIMISTIC STATE
+ * ========================================================================== */
+
+function loadPendingQueue() {
+  const arr = safeJsonParse(localStorage.getItem(STORAGE_KEYS.PENDING_QUEUE));
+  return Array.isArray(arr) ? arr : [];
+}
+
+function savePendingQueue() {
+  localStorage.setItem(STORAGE_KEYS.PENDING_QUEUE, JSON.stringify(state.pendingQueue));
+  updatePendingSyncBadge();
+}
+
+function isQueueDueForFlush() {
+  if (state.pendingQueue.length === 0) return false;
+  const oldest = Number(state.pendingQueue[0].queuedAt || Date.now());
+  return Date.now() - oldest >= BATCH_FLUSH_INTERVAL_MS;
+}
+
+function setupPendingQueueScheduler() {
+  const pendingBtn = document.getElementById('pending-sync-btn');
+  if (pendingBtn) {
+    pendingBtn.addEventListener('click', () => {
+      flushPendingQueue({ silent: false, force: true });
+    });
+  }
+
+  // Cek tiap 30 detik apakah antrean tertua sudah mencapai 5 menit
+  setInterval(() => {
+    if (isQueueDueForFlush() && navigator.onLine !== false) {
+      flushPendingQueue({ silent: true });
+    }
+  }, 30 * 1000);
+
+  window.addEventListener('online', () => {
+    if (isQueueDueForFlush()) {
+      flushPendingQueue({ silent: true });
+    }
+  });
+}
+
+function updatePendingSyncBadge() {
+  const btn = document.getElementById('pending-sync-btn');
+  const countEl = document.getElementById('pending-sync-count');
+  if (!btn || !countEl) return;
+
+  const count = state.pendingQueue.length;
+  countEl.textContent = String(count);
+  btn.classList.toggle('hidden', count === 0);
+  if (state.isFlushing) {
+    btn.textContent = `🔄 Mengirim (${count})...`;
+  } else {
+    btn.innerHTML = `⏳ <span id="pending-sync-count">${count}</span> Antrean`;
+  }
+}
+
+function enqueueOperation(type, data) {
+  // Jika menghapus transaksi yang belum sempat dikirim ke server, batalkan langsung di antrean lokal
+  if (type === 'deleteTransaction') {
+    const idx = state.pendingQueue.findIndex(
+      (op) => op.type === 'addTransaction' && op.data && op.data.id === data.id
+    );
+    if (idx !== -1) {
+      state.pendingQueue.splice(idx, 1);
+      savePendingQueue();
+      state.data = applyPendingQueueToData(state.serverData, state.pendingQueue);
+      renderAll();
+      return;
+    }
+  }
+
+  state.pendingQueue.push({
+    opId: generateClientId('OP'),
+    type,
+    queuedAt: Date.now(),
+    data,
+  });
+  savePendingQueue();
+
+  if (state.serverData) {
+    state.data = applyPendingQueueToData(state.serverData, state.pendingQueue);
+  }
+  renderAll();
+}
+
+async function flushPendingQueue({ silent = true, force = false } = {}) {
+  if (state.isFlushing || state.pendingQueue.length === 0) return;
+  if (!force && !isQueueDueForFlush()) return;
+
+  state.isFlushing = true;
+  updatePendingSyncBadge();
+  const batch = state.pendingQueue.slice();
+
+  try {
+    const res = await apiPost('batchSync', { operations: batch });
+    const sentOpIds = new Set(batch.map((o) => o.opId));
+    state.pendingQueue = state.pendingQueue.filter((o) => !sentOpIds.has(o.opId));
+    savePendingQueue();
+
+    state.serverData = res;
+    state.data = applyPendingQueueToData(res, state.pendingQueue);
+    state.lastSyncedAtMs = Date.now();
+    if (res.user) state.user = res.user;
+    localStorage.setItem(STORAGE_KEYS.DATA_CACHE, JSON.stringify(res));
+
+    renderAll();
+    if (!silent) {
+      showToast(res.message || `${batch.length} perubahan tersinkron ke Sheets.`, 'success');
+    }
+  } catch (err) {
+    if (!silent) {
+      showToast(`Gagal mengirim antrean: ${err.message}`, 'error');
+    }
+  } finally {
+    state.isFlushing = false;
+    updatePendingSyncBadge();
+  }
+}
+
+function applyPendingQueueToData(baseData, queue) {
+  if (!baseData) return null;
+  if (!queue || queue.length === 0) {
+    return baseData;
+  }
+
+  const cloned = JSON.parse(JSON.stringify(baseData));
+  const wallets = cloned.wallets || [];
+  const transactions = cloned.transactions || [];
+  const debts = cloned.debts || [];
+  const counterparties = cloned.counterparties || [];
+
+  const findWallet = (pemilik, nama) =>
+    wallets.find(
+      (w) =>
+        w.pemilik.toLowerCase() === String(pemilik || '').trim().toLowerCase() &&
+        w.nama.toLowerCase() === String(nama || '').trim().toLowerCase()
+    );
+
+  const adjustTxWallet = (tx, factor) => {
+    const src = findWallet(tx.oleh, tx.dompet);
+    if (tx.jenis === 'Masuk') {
+      if (src) src.saldoTerkini += factor * tx.nominal;
+    } else if (tx.jenis === 'Keluar') {
+      if (src) src.saldoTerkini -= factor * tx.nominal;
+    } else if (tx.jenis === 'Transfer') {
+      if (src) src.saldoTerkini -= factor * tx.nominal;
+      const dst = findWallet(tx.tujuanPemilik, tx.tujuanDompet);
+      if (dst) dst.saldoTerkini += factor * tx.nominal;
+    }
+    if (tx.biayaAdmin > 0 && src) {
+      src.saldoTerkini -= factor * tx.biayaAdmin;
+    }
+  };
+
+  queue.forEach((op) => {
+    const d = op.data || {};
+    if (op.type === 'addTransaction') {
+      const tx = {
+        id: d.id,
+        tanggal: d.tanggal,
+        jenis: d.jenis,
+        oleh: d.oleh,
+        kategori: d.kategori || '',
+        dompet: d.dompet || '',
+        tujuanPemilik: d.tujuanPemilik || '',
+        tujuanDompet: d.tujuanDompet || '',
+        nominal: Number(d.nominal || 0),
+        biayaAdmin: Number(d.biayaAdmin || 0),
+        keterangan: d.keterangan || '',
+        dicatat: d.dicatat || '',
+        akun: (state.user && state.user.email) || '',
+        cek: '',
+        pihak: d.pihak || '',
+        _pending: true,
+      };
+      transactions.unshift(tx);
+      adjustTxWallet(tx, 1);
+      if (tx.pihak && !counterparties.some((c) => c.nama.toLowerCase() === tx.pihak.toLowerCase())) {
+        counterparties.push({ nama: tx.pihak, saldoAwal: 0, catatan: '' });
+      }
+    } else if (op.type === 'deleteTransaction') {
+      const idx = transactions.findIndex((t) => t.id === d.id);
+      if (idx !== -1) {
+        const [removed] = transactions.splice(idx, 1);
+        adjustTxWallet(removed, -1);
+      }
+    } else if (op.type === 'addDebt') {
+      const nominal = Number(d.nominal || 0);
+      const debtObj = {
+        id: d.id,
+        tanggal: d.tanggal,
+        jenis: d.jenis,
+        nama: d.nama,
+        nominal: nominal,
+        oleh: d.oleh,
+        dompet: d.dompet || '',
+        induk: '',
+        keterangan: d.keterangan || '',
+        ubahSaldo: d.ubahSaldo || 'Ya',
+        dicatat: d.dicatat || '',
+        akun: (state.user && state.user.email) || '',
+        terbayar: 0,
+        sisa: nominal,
+        status: 'Belum lunas',
+        _pending: true,
+      };
+      debts.push(debtObj);
+      if (String(debtObj.ubahSaldo).toLowerCase() === 'ya' && debtObj.dompet) {
+        const w = findWallet(debtObj.oleh, debtObj.dompet);
+        if (w) {
+          w.saldoTerkini += debtObj.jenis === 'Hutang' ? nominal : -nominal;
+        }
+      }
+      if (debtObj.nama && !counterparties.some((c) => c.nama.toLowerCase() === debtObj.nama.toLowerCase())) {
+        counterparties.push({ nama: debtObj.nama, saldoAwal: 0, catatan: '' });
+      }
+    } else if (op.type === 'addDebtPayment') {
+      const nominal = Number(d.nominal || 0);
+      const parent = debts.find((x) => x.id === d.induk && (x.jenis === 'Piutang' || x.jenis === 'Hutang'));
+      const payObj = {
+        id: d.id,
+        tanggal: d.tanggal,
+        jenis: 'Pembayaran',
+        nama: parent ? parent.nama : '',
+        nominal: nominal,
+        oleh: d.oleh,
+        dompet: d.dompet || '',
+        induk: d.induk,
+        keterangan: d.keterangan || '',
+        ubahSaldo: d.ubahSaldo || 'Ya',
+        dicatat: d.dicatat || '',
+        akun: (state.user && state.user.email) || '',
+        terbayar: 0,
+        sisa: 0,
+        status: '',
+        _pending: true,
+      };
+      debts.push(payObj);
+
+      if (parent) {
+        parent.terbayar = Number(parent.terbayar || 0) + nominal;
+        parent.sisa = parent.nominal - parent.terbayar;
+        parent.status = parent.sisa <= 0 ? 'Lunas' : 'Belum lunas';
+        if (String(payObj.ubahSaldo).toLowerCase() === 'ya' && payObj.dompet) {
+          const w = findWallet(payObj.oleh, payObj.dompet);
+          if (w) {
+            w.saldoTerkini += parent.jenis === 'Piutang' ? nominal : -nominal;
+          }
+        }
+      }
+    }
+  });
+
+  // Urutkan ulang transaksi terbaru di atas
+  transactions.sort((a, b) => {
+    if (a.tanggal !== b.tanggal) return b.tanggal.localeCompare(a.tanggal);
+    return String(b.dicatat || '').localeCompare(String(a.dicatat || ''));
+  });
+
+  const totalSaldoLikuid = wallets.reduce((s, w) => s + Number(w.saldoTerkini || 0), 0);
+  const danaDarurat = Number((cloned.config && cloned.config.danaDarurat) || (cloned.summary && cloned.summary.danaDarurat) || 0);
+  const totalPiutangBelumLunas = debts
+    .filter((d) => d.jenis === 'Piutang' && d.status === 'Belum lunas')
+    .reduce((s, d) => s + Math.max(0, Number(d.sisa || 0)), 0);
+  const totalHutangBelumLunas = debts
+    .filter((d) => d.jenis === 'Hutang' && d.status === 'Belum lunas')
+    .reduce((s, d) => s + Math.max(0, Number(d.sisa || 0)), 0);
+
+  cloned.summary = {
+    ...(cloned.summary || {}),
+    totalSaldoLikuid,
+    danaDarurat,
+    saldoBebasPakai: totalSaldoLikuid - danaDarurat,
+    totalPiutangBelumLunas,
+    totalHutangBelumLunas,
+  };
+
+  return cloned;
 }
 
 /* ==========================================================================
@@ -492,6 +793,7 @@ function switchTab(tabName) {
 function renderAll() {
   if (!state.data) return;
 
+  updatePendingSyncBadge();
   renderUserAndSyncInfo();
   populateFormSelects();
   renderDashboardSummary();
@@ -1140,6 +1442,8 @@ function setupTransactionForm() {
     }
 
     const payload = {
+      id: generateClientId('T'),
+      dicatat: formatLocalDateTimeStr(),
       jenis,
       tanggal: document.getElementById('tx-tanggal').value,
       oleh: document.getElementById('tx-oleh').value,
@@ -1153,26 +1457,25 @@ function setupTransactionForm() {
       pihak: document.getElementById('tx-pihak').value.trim(),
     };
 
-    showLoader('Menyimpan Transaksi...', `${jenis} • ${formatRupiah(nominal)}`);
-    try {
-      const res = await apiPost('addTransaction', payload);
-      state.data = res;
-      localStorage.setItem(STORAGE_KEYS.DATA_CACHE, JSON.stringify(res));
-
-      // Reset sebagian input untuk entri cepat berikutnya
-      document.getElementById('tx-nominal').value = '';
-      document.getElementById('tx-biaya-admin').value = '0';
-      document.getElementById('tx-keterangan').value = '';
-      document.getElementById('tx-pihak').value = '';
-      clearReceiptPreview();
-
-      renderAll();
-      showToast(res.message || 'Transaksi berhasil disimpan.', 'success');
-    } catch (err) {
-      showToast(err.message, 'error');
-    } finally {
-      hideLoader();
+    if (
+      jenis === 'Transfer' &&
+      `${payload.oleh}||${payload.dompet}`.toLowerCase() ===
+        `${payload.tujuanPemilik}||${payload.tujuanDompet}`.toLowerCase()
+    ) {
+      showToast('Dompet asal dan dompet tujuan tidak boleh sama.', 'error');
+      return;
     }
+
+    enqueueOperation('addTransaction', payload);
+
+    // Reset sebagian input untuk entri cepat berikutnya
+    document.getElementById('tx-nominal').value = '';
+    document.getElementById('tx-biaya-admin').value = '0';
+    document.getElementById('tx-keterangan').value = '';
+    document.getElementById('tx-pihak').value = '';
+    clearReceiptPreview();
+
+    showToast(`Tersimpan! Akan disinkron ke Sheets tiap 5 menit (${state.pendingQueue.length} antrean).`, 'success');
   });
 }
 
@@ -1308,7 +1611,7 @@ function renderTransactionList() {
               <div class="flex items-stretch gap-3 min-w-0 flex-1">
                 <span class="w-1 rounded-full ${barColor} shrink-0 my-0.5"></span>
                 <div class="min-w-0 flex-1">
-                  <p class="text-sm font-bold truncate">${escapeHtml(title)}</p>
+                  <p class="text-sm font-bold truncate">${t._pending ? '<span title="Menunggu sinkronisasi" class="mr-1">⏳</span>' : ''}${escapeHtml(title)}</p>
                   <p class="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">${escapeHtml(subParts.join(' • '))}</p>
                 </div>
               </div>
@@ -1372,24 +1675,14 @@ function setupTxDetailModal() {
     if (e.target === modal) modal.classList.add('hidden');
   });
 
-  document.getElementById('tx-detail-delete-btn').addEventListener('click', async () => {
+  document.getElementById('tx-detail-delete-btn').addEventListener('click', () => {
     const tx = state.selectedTxForDetail;
     if (!tx) return;
-    if (!confirm(`Hapus transaksi ${tx.id} (${formatRupiah(tx.nominal)}) dari Google Sheets?`)) return;
+    if (!confirm(`Hapus transaksi ${tx.id} (${formatRupiah(tx.nominal)})?`)) return;
 
-    showLoader('Menghapus Transaksi...', tx.id);
-    try {
-      const res = await apiPost('deleteTransaction', { id: tx.id });
-      state.data = res;
-      localStorage.setItem(STORAGE_KEYS.DATA_CACHE, JSON.stringify(res));
-      modal.classList.add('hidden');
-      renderAll();
-      showToast(res.message || 'Transaksi dihapus.', 'success');
-    } catch (err) {
-      showToast(err.message, 'error');
-    } finally {
-      hideLoader();
-    }
+    enqueueOperation('deleteTransaction', { id: tx.id });
+    modal.classList.add('hidden');
+    showToast('Transaksi dihapus (menunggu sinkronisasi ke Sheets).', 'success');
   });
 }
 
@@ -1474,6 +1767,8 @@ function setupDebtForm() {
     }
 
     const payload = {
+      id: generateClientId('U'),
+      dicatat: formatLocalDateTimeStr(),
       jenis,
       nama,
       tanggal: document.getElementById('debt-tanggal').value,
@@ -1484,23 +1779,13 @@ function setupDebtForm() {
       keterangan: document.getElementById('debt-keterangan').value.trim(),
     };
 
-    showLoader(`Menyimpan ${jenis}...`, `${nama} • ${formatRupiah(nominal)}`);
-    try {
-      const res = await apiPost('addDebt', payload);
-      state.data = res;
-      localStorage.setItem(STORAGE_KEYS.DATA_CACHE, JSON.stringify(res));
+    enqueueOperation('addDebt', payload);
 
-      document.getElementById('debt-nama').value = '';
-      document.getElementById('debt-nominal').value = '';
-      document.getElementById('debt-keterangan').value = '';
+    document.getElementById('debt-nama').value = '';
+    document.getElementById('debt-nominal').value = '';
+    document.getElementById('debt-keterangan').value = '';
 
-      renderAll();
-      showToast(res.message || `${jenis} berhasil dicatat.`, 'success');
-    } catch (err) {
-      showToast(err.message, 'error');
-    } finally {
-      hideLoader();
-    }
+    showToast(`${jenis} tersimpan! Sinkron otomatis tiap 5 menit (${state.pendingQueue.length} antrean).`, 'success');
   });
 }
 
@@ -1562,7 +1847,7 @@ function renderDebtSection() {
           <div class="flex flex-wrap items-start justify-between gap-2">
             <div>
               <div class="flex items-center gap-2 flex-wrap">
-                <span class="font-bold text-sm">${escapeHtml(d.nama)}</span>
+                <span class="font-bold text-sm">${d._pending ? '<span title="Menunggu sinkronisasi" class="mr-1">⏳</span>' : ''}${escapeHtml(d.nama)}</span>
                 <span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${
                   isPiutang
                     ? 'bg-sky-100 text-sky-700 dark:bg-sky-900/50 dark:text-sky-300'
@@ -1669,6 +1954,8 @@ function setupPaymentModal() {
 
     const ubahSaldo = document.getElementById('pay-ubah-saldo').value;
     const payload = {
+      id: generateClientId('B'),
+      dicatat: formatLocalDateTimeStr(),
       induk: document.getElementById('pay-induk').value,
       tanggal: document.getElementById('pay-tanggal').value,
       oleh: document.getElementById('pay-oleh').value,
@@ -1678,19 +1965,9 @@ function setupPaymentModal() {
       keterangan: document.getElementById('pay-keterangan').value.trim(),
     };
 
-    showLoader('Menyimpan Pembayaran...', formatRupiah(nominal));
-    try {
-      const res = await apiPost('addDebtPayment', payload);
-      state.data = res;
-      localStorage.setItem(STORAGE_KEYS.DATA_CACHE, JSON.stringify(res));
-      modal.classList.add('hidden');
-      renderAll();
-      showToast(res.message || 'Pembayaran berhasil dicatat.', 'success');
-    } catch (err) {
-      showToast(err.message, 'error');
-    } finally {
-      hideLoader();
-    }
+    enqueueOperation('addDebtPayment', payload);
+    modal.classList.add('hidden');
+    showToast(`Pembayaran tersimpan! Sinkron otomatis tiap 5 menit (${state.pendingQueue.length} antrean).`, 'success');
   });
 }
 
@@ -1717,7 +1994,8 @@ function setupCryptoAndSettings() {
     showLoader('Memperbarui Harga Kripto...', 'Mengambil kurs IDR dari CoinGecko');
     try {
       const res = await apiPost('refreshCrypto', {});
-      state.data = res;
+      state.serverData = res;
+      state.data = applyPendingQueueToData(res, state.pendingQueue);
       localStorage.setItem(STORAGE_KEYS.DATA_CACHE, JSON.stringify(res));
       renderAll();
       showToast(res.message || 'Harga kripto diperbarui.', 'success');
@@ -1743,13 +2021,24 @@ function setupCryptoAndSettings() {
 
   document.getElementById('settings-resync-btn').addEventListener('click', () => syncAllData({ silent: false }));
 
-  document.getElementById('settings-clear-cache-btn').addEventListener('click', () => {
+  document.getElementById('settings-clear-cache-btn').addEventListener('click', async () => {
+    if (state.pendingQueue.length > 0) {
+      showToast('Mengirim antrean tertunda sebelum membersihkan cache...', 'info');
+      await flushPendingQueue({ silent: false, force: true });
+      if (state.pendingQueue.length > 0) return;
+    }
     localStorage.removeItem(STORAGE_KEYS.DATA_CACHE);
     showToast('Cache lokal dibersihkan. Menyinkronkan ulang...', 'info');
     syncAllData({ silent: false });
   });
 
-  document.getElementById('logout-btn').addEventListener('click', logout);
+  document.getElementById('logout-btn').addEventListener('click', async () => {
+    if (state.pendingQueue.length > 0) {
+      showToast('Mengirim antrean tertunda sebelum keluar...', 'info');
+      await flushPendingQueue({ silent: true, force: true });
+    }
+    logout();
+  });
 }
 
 function renderCryptoSection() {
@@ -1862,6 +2151,31 @@ function getTodayStr() {
   const m = String(d.getMonth() + 1).padStart(2, '0');
   const day = String(d.getDate()).padStart(2, '0');
   return `${y}-${m}-${day}`;
+}
+
+function formatLocalDateTimeStr() {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  return `${y}-${m}-${day} ${hh}:${mm}:${ss}`;
+}
+
+function generateClientId(prefix) {
+  const d = new Date();
+  const yy = String(d.getFullYear()).slice(-2);
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  const chars = '0123456789abcdefghijklmnopqrstuvwxyz';
+  const c1 = chars.charAt(Math.floor(Math.random() * chars.length));
+  const c2 = chars.charAt(Math.floor(Math.random() * chars.length));
+  return `${prefix}${yy}${mm}${dd}${hh}${mi}${ss}${c1}${c2}`;
 }
 
 function getCurrentMonthStr() {
